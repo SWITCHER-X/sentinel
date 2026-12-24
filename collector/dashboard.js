@@ -44,7 +44,7 @@ class SentinelDashboard {
     };
 
     this.API_BASE = '/api/v1';
-    this.ROW_H = { compact: 28, comfortable: 40 };
+    this.ROW_H = { compact: 28, comfortable: 38 };
     this.BUFFER = 10;
     this.MAX_LOGS = 10000;
 
@@ -182,7 +182,9 @@ class SentinelDashboard {
   initTheme() {
     let saved = null;
     try { saved = localStorage.getItem('sentinel-theme'); } catch (e) {}
-    this.state.theme = saved || 'dark';
+    let prefersLight = false;
+    try { prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches; } catch (e) {}
+    this.state.theme = saved || (prefersLight ? 'light' : 'dark');
     try {
       this.state.density = 'comfortable'; /* fixed: one row rhythm in the console */
       this.state.sidebarCollapsed = localStorage.getItem('sentinel-sidebar') === '1';
@@ -644,6 +646,12 @@ class SentinelDashboard {
     set('[data-stat-critical]', this.fmt.number(data.critical_threats ?? 0));
     set('[data-stat-exfil]', this.fmt.number(data.exfil_attempts ?? 0));
     set('[data-stat-kernel]', this.fmt.number(data.kernel_alerts ?? 0));
+    set('[data-stat-open-incidents]', this.fmt.number(data.open_incidents ?? 0));
+    set('[data-stat-hosts]', this.fmt.number(data.active_nodes ?? 1));
+    set('[data-stat-cve]', this.fmt.number(data.cve?.count ?? 0));
+    set('[data-stat-threats]', this.fmt.number(
+      (data.exec_threats ?? 0) + (data.file_threats ?? 0) +
+      (data.network_threats ?? 0) + (data.geo_blocks ?? 0)));
   }
 
   updateStatusText(data) {
@@ -672,6 +680,13 @@ class SentinelDashboard {
       openInc,
       stale
     ].filter(Boolean).join(' · ');
+    const scope = this.$('[data-feed-scope]');
+    if (scope) {
+      const host = this.state.selectedHost === 'all' ? 'all hosts' : this.state.selectedHost;
+      const range = this.state.timeRange === 'live' ? 'live' : this.state.timeRange;
+      const filter = (this.state.currentFilter || 'ALL').toLowerCase();
+      scope.textContent = `${host} / ${range} / ${filter}`;
+    }
   }
 
   async updateCveDefinitions() {
@@ -928,6 +943,7 @@ class SentinelDashboard {
     const row = this.el('div', {
       class: 'timeline-row event-row virtual-item',
       role: 'option',
+      'data-sev': sev,
       'aria-selected': 'false',
       'data-idx': String(index),
       'data-lineage': log.lineage_id != null ? String(log.lineage_id) : '',
@@ -1109,6 +1125,7 @@ class SentinelDashboard {
 
     const item = this.el('div', {
       class: 'lineage-item',
+      'data-tone': state.tone,
       'data-lineage-item': String(tree.lineage_id ?? ''),
       role: 'option',
       onclick: () => { this.focusLineage(tree.lineage_id); this.openLineageDetail(tree.lineage_id); },
@@ -1359,18 +1376,18 @@ class SentinelDashboard {
     const css = getComputedStyle(document.documentElement);
     const C = (v, fb) => (css.getPropertyValue(v).trim() || fb);
     this._colors = {
-      border: C('--border', '#1e2a36'),
-      borderStrong: C('--border-strong', '#2d3e4e'),
-      fg: C('--fg', '#e8ecf1'),
-      fgMuted: C('--fg-muted', '#6b7a8a'),
-      fgDim: C('--fg-dim', '#3d4a5a'),
-      accent: C('--accent', '#00d4aa'),
-      crit: C('--crit', '#ff3b30'),
-      high: C('--high', '#ff9f0a'),
-      med: C('--med', '#00b4d8'),
-      low: C('--low', '#34c759'),
-      ok: C('--ok', '#34c759'),
-      cardBg: C('--bg-sunken', '#080c10')
+      border: C('--border', '#25312d'),
+      borderStrong: C('--border-strong', '#3a4a44'),
+      fg: C('--fg', '#eae6da'),
+      fgMuted: C('--fg-muted', '#aab2a8'),
+      fgDim: C('--fg-dim', '#7f8a83'),
+      accent: C('--accent', '#d5ad62'),
+      crit: C('--crit', '#e8786b'),
+      high: C('--high', '#e3a25c'),
+      med: C('--med', '#8fb2cb'),
+      low: C('--low', '#8fbe9d'),
+      ok: C('--ok', '#8fbe9d'),
+      cardBg: C('--bg-sunken', '#0a0e0d')
     };
 
     // ── Layout: per-tree tidy horizontal tree ──
@@ -1607,7 +1624,7 @@ class SentinelDashboard {
     const max = Math.max(...series, 1);
     const cs = getComputedStyle(document.documentElement);
     const colorMap = { kills: '--crit', exfil: '--crit', events: '--accent', cpu: '--med', mem: '--med', net: '--accent' };
-    const col = cs.getPropertyValue(colorMap[key] || '--accent').trim() || '#00d4aa';
+    const col = cs.getPropertyValue(colorMap[key] || '--accent').trim() || '#d5ad62';
     // area fill
     ctx.beginPath();
     ctx.moveTo(0, h);
@@ -2502,6 +2519,7 @@ class SentinelDashboard {
     this.els.actBlockAll?.addEventListener('click', () => this.blockAllThreats());
     this.els.actRefresh?.addEventListener('click', () => this.refreshAll());
     this.els.actReports?.addEventListener('click', () => this.openReportsPanel());
+    this.data('metric-reports')?.addEventListener('click', () => this.openReportsPanel());
     this.els.accountBtn?.addEventListener('click', () => this.openAdminPanel('account'));
     this.els.adminClose?.addEventListener('click', () => this.closeAdminPanel());
     this.els.reportsClose?.addEventListener('click', () => this.closeReportsPanel());

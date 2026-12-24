@@ -16,21 +16,22 @@
 </script>
 <style>
 :root {
-  --ground: #101112; --surface: #151719; --sunken: #0b0c0d;
-  --line: #25292d; --line-strong: #363c43;
-  --ink: #e8e6e3; --ink-muted: #a6a39f; --ink-faint: #8a8f94;
-  --accent: #8fb0d9; --accent-soft: rgba(143,176,217,0.12);
-  --crit: #e2685f;
+  --ground: #0f1312; --surface: #151b19; --raised: #1c2421; --sunken: #0a0e0d;
+  --line: #25312d; --line-strong: #3a4a44;
+  --ink: #eae6da; --ink-muted: #aab2a8; --ink-faint: #7f8a83;
+  --accent: #d5ad62; --accent-soft: rgba(213,173,98,0.14);
+  --crit: #e8786b;
   --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "Liberation Serif", Georgia, serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --r-sm: 4px; --r-md: 6px; --dur: 140ms; --ease: cubic-bezier(0.2,0,0,1);
+  --r-sm: 2px; --r-md: 3px; --dur: 140ms; --ease: cubic-bezier(0.2,0,0,1);
 }
 [data-theme="light"] {
-  --ground: #f3f1ec; --surface: #fbfaf7; --sunken: #e9e6e0;
-  --line: #dcd8d1; --line-strong: #c3beb5;
-  --ink: #17191b; --ink-muted: #54585c; --ink-faint: #777c81;
-  --accent: #3f6f9f; --accent-soft: rgba(63,111,159,0.10);
-  --crit: #a8342b;
+  --ground: #f1ede2; --surface: #faf7ee; --raised: #fffdf7; --sunken: #e8e2d4;
+  --line: #d8d1c0; --line-strong: #b8ae99;
+  --ink: #1c1c17; --ink-muted: #5b5a50; --ink-faint: #6b685c;
+  --accent: #6f5016; --accent-soft: rgba(111,80,22,0.12);
+  --crit: #a9342a;
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.01ms !important; } }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -44,22 +45,33 @@ body {
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 input { caret-color: var(--accent); }
 .card {
-  width: 100%; max-width: 380px; padding: 28px;
-  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md);
+  width: 100%; max-width: 392px; padding: 32px;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-top: 3px solid var(--accent); border-radius: var(--r-md);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.22);
 }
-.brand { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
-.brand strong { font-size: 0.9375rem; font-weight: 650; letter-spacing: 0.02em; }
-.brand span { color: var(--ink-faint); font-size: 0.75rem; }
-.subtitle { color: var(--ink-muted); font-size: 0.75rem; margin-bottom: 22px; }
+.brand { display: flex; align-items: center; gap: 11px; margin-bottom: 10px; }
+.brand-mark { color: var(--ink); flex-shrink: 0; }
+.brand-text { display: flex; flex-direction: column; gap: 3px; line-height: 1; }
+.brand strong {
+  font-family: var(--font-display); font-size: 1.35rem; font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.brand-text span {
+  color: var(--ink-faint); font-family: var(--font-mono); font-size: 8px;
+  letter-spacing: 0.2em; text-transform: uppercase;
+}
+.subtitle { color: var(--ink-muted); font-size: 0.75rem; margin-bottom: 24px; }
 label {
   display: block; margin: 14px 0 6px;
-  color: var(--ink-muted); font-size: 0.75rem;
+  color: var(--ink-faint); font-family: var(--font-mono); font-size: 9px;
+  letter-spacing: 0.14em; text-transform: uppercase;
 }
 input {
   width: 100%; height: 36px; padding: 0 10px;
   background: var(--sunken); color: var(--ink);
   border: 1px solid var(--line); border-radius: var(--r-sm);
-  font: inherit;
+  font-family: var(--font-mono); font-size: 0.75rem;
   transition: border-color var(--dur) var(--ease);
 }
 input:hover { border-color: var(--line-strong); }
@@ -75,9 +87,10 @@ input:focus { outline: none; border-color: var(--accent); }
 .pw-toggle:hover, .pw-toggle:focus-visible { color: var(--ink); background: var(--raised, #1c1f22); }
 button[type="submit"] {
   width: 100%; height: 38px; margin-top: 20px;
-  background: var(--ink); color: var(--ground);
+  background: var(--accent); color: var(--ground);
   border: 0; border-radius: var(--r-sm);
-  font: inherit; font-weight: 600; font-size: 0.8125rem; cursor: pointer;
+  font-family: var(--font-mono); font-weight: 600; font-size: 0.6875rem;
+  letter-spacing: 0.1em; text-transform: uppercase; cursor: pointer;
   transition: opacity var(--dur) var(--ease);
 }
 button[type="submit"]:hover { opacity: 0.92; }
@@ -85,7 +98,8 @@ button[type="submit"]:disabled { opacity: 0.55; cursor: progress; }
 .link-btn {
   width: auto; margin: 14px auto 0; padding: 4px 8px; display: block;
   background: transparent; color: var(--accent); border: 0;
-  font: inherit; font-size: 0.75rem; cursor: pointer;
+  font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
+  text-transform: uppercase; cursor: pointer;
 }
 .link-btn:hover { text-decoration: underline; }
 .err { min-height: 18px; margin-top: 12px; color: var(--crit); font-size: 0.75rem; }
@@ -96,7 +110,16 @@ button[type="submit"]:disabled { opacity: 0.55; cursor: progress; }
 </head>
 <body>
 <div class="card">
-  <div class="brand"><strong>SENTINEL</strong><span>lineage EDR</span></div>
+  <div class="brand">
+    <svg class="brand-mark" width="25" height="25" viewBox="0 0 21 21" aria-hidden="true">
+      <rect x="1" y="8" width="2.4" height="12" fill="currentColor"/>
+      <rect x="5.4" y="3.5" width="2.4" height="16.5" fill="currentColor"/>
+      <rect x="9.8" y="6" width="2.4" height="14" fill="currentColor"/>
+      <rect x="14.2" y="1" width="2.4" height="19" fill="var(--accent)"/>
+      <circle cx="19" cy="19" r="1.2" fill="var(--accent)"/>
+    </svg>
+    <div class="brand-text"><strong>SENTINEL</strong><span>lineage EDR</span></div>
+  </div>
   <p class="subtitle" id="subtitle">Sign in to your local SENTINEL account.</p>
   <form id="f" novalidate>
     <div id="step1">
