@@ -23,7 +23,7 @@ import struct
 import functools
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 from types import SimpleNamespace
 
 # ─── Configuration ───
@@ -443,6 +443,207 @@ def is_protected(pid: int, entry=None) -> bool:
     if pid <= 1 or pid in PROTECTED_PIDS:
         return True
     return entry is not None and entry.comm in PROTECTED_COMMS
+
+
+# Package managers spawn helpers (gpg, tar, curl, hooks) that look like attacks
+# out of context. Anything below one of these binaries is never killed or
+# blocked: it is logged instead. Matched by exact binary path, not comm, so a
+# renamed process cannot claim protection without write access to /usr/bin.
+PROTECTED_TREES = {p.strip() for p in os.getenv(
+    "SENTINEL_PROTECTED_TREES",
+    "/usr/bin/pacman,/usr/bin/pacman-key,/usr/bin/makepkg,/usr/bin/yay,"
+    "/usr/bin/paru,/usr/bin/apt,/usr/bin/apt-get,/usr/bin/dpkg,"
+    "/usr/bin/dnf,/usr/bin/rpm,/usr/bin/zypper").split(",") if p.strip()}
+
+# /bin and /sbin are symlinks to /usr/bin on merged-usr systems, and a process
+# can be exec'd through either spelling (or with ".." inside the path).
+_USR_ALIASES = (("/bin/", "/usr/bin/"), ("/sbin/", "/usr/bin/"))
+
+
+def _protected_binary(path: str) -> bool:
+    """True if `path` names a package manager (exact path, no comm guessing).
+
+    Paths are normalised (realpath + merged-usr /bin,/sbin aliases) so that
+    `/bin/apt-get` and `/usr/bin/../bin/pacman` are recognised, while a renamed
+    binary in /tmp is not.
+    """
+    if not path:
+        return False
+    if path in PROTECTED_TREES:
+        return True
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    if real in PROTECTED_TREES:
+        return True
+    for alias, target in _USR_ALIASES:
+        if real.startswith(alias) and target + real[len(alias):] in PROTECTED_TREES:
+            return True
+        if real.startswith(target) and alias + real[len(target):] in PROTECTED_TREES:
+            return True
+    return False
+
+
+def _proc_exe(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def _proc_ppid(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+def _in_protected_tree(entry) -> bool:
+    """True if the entry or any ancestor is a protected package manager.
+
+    Walks the live lineage tree first, then falls back to /proc: after an agent
+    restart (or a dropped fork/exec event) the ancestor entry is missing, and a
+    package-manager descendant must still never be enforced.
+    """
+    seen, cur, hops = set(), entry, 0
+    while cur is not None and hops < 64:
+        pid = getattr(cur, "pid", 0) or 0
+        if pid in seen:
+            break
+        seen.add(pid)
+        if _protected_binary(getattr(cur, "binary_path", "")):
+            return True
+        cur = lineage_tree.get(getattr(cur, "ppid", 0) or 0)
+        hops += 1
+
+    # Incomplete lineage tree: walk the real process ancestry instead.
+    pid, seen_live, hops = getattr(entry, "pid", 0) or 0, set(), 0
+    while pid and pid not in seen_live and hops < 64:
+        seen_live.add(pid)
+        if _protected_binary(_proc_exe(pid)):
+            return True
+        pid = _proc_ppid(pid)
+        hops += 1
+    return False
+
+
+_QUOTED = r'(?:"[^"]*"|\'[^\']*\'|\S+)'
+
+_SECRET_RES = [
+    # --password=hunter2 / --pass hunter2 / --token=... (quoted values too)
+    (re.compile(r"(?i)(--?(?:password|passwd|pass|token|secret|secret[-_]?key|api[-_]?key|auth)[= ]+)" + _QUOTED), r"\1[REDACTED]"),
+    # Authorization: Bearer <tok> (before the generic key=value rule)
+    (re.compile(r"(?i)(authorization:\s*(?:bearer|basic|token)\s+)" + _QUOTED), r"\1[REDACTED]"),
+    # scheme://user:pass@host
+    (re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1[REDACTED]@"),
+    # curl -u user:pass / --user user:pass (attached -uuser:pass too)
+    (re.compile(r"(?i)((?:^|\s)(?:-u|--user)(?:[= ]*)[^\s:]+:)" + _QUOTED), r"\1[REDACTED]"),
+    # -phunter2 (mysql/docker) but keep -p 2222 / -p tcp / -p 8080:80
+    (re.compile(r"(?i)((?:^|\s)-p(?:\s+)?)(?!(?:tcp|udp|icmp|icmpv6|sctp|\d{1,5}(?::\d{1,5})?)(?:\s|$))" + _QUOTED), r"\1[REDACTED]"),
+    # password=hunter2, X-Api-Key: ..., access_token=..., client_secret=...
+    (re.compile(r"(?i)((?:^|[\s\"'\-,;_])(?:password|passwd|pass|token|secret|api[-_]?key|apikey|"
+                r"access[-_]?key|client[-_]?secret|credential)[\w.-]*\s*[:=]\s*)" + _QUOTED), r"\1[REDACTED]"),
+    # env-style SECRET=value (case-insensitive, any prefix/suffix)
+    (re.compile(r"(?i)\b([A-Z0-9_]*(?:password|passwd|token|secret|api_?key|access_key)[A-Z0-9_]*=)" + _QUOTED), r"\1[REDACTED]"),
+    # well-known key formats
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
+]
+
+
+def redact_cmdline(cmdline: str) -> str:
+    """Mask credentials before a command line leaves the host (rules still
+    match against the raw command line)."""
+    for rx, rep in _SECRET_RES:
+        cmdline = rx.sub(rep, cmdline)
+    return cmdline
+
+
+# ─── Kill reporting: append-only log + desktop notification ───
+KILL_LOG = os.getenv("SENTINEL_KILL_LOG", "/var/lib/sentinel/kills.log")
+NOTIFY_ENABLED = os.getenv("SENTINEL_NOTIFY", "1") == "1"
+_NOTIFY_MIN_GAP = float(os.getenv("SENTINEL_NOTIFY_GAP", "3"))
+_notify_last = 0.0
+_notify_lock = threading.Lock()
+
+
+def _log_kill(record: dict) -> None:
+    """One JSON object per line; `sentinel-kills` reads this file."""
+    try:
+        with open(KILL_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError as e:
+        print(f"[-] kill log write failed ({KILL_LOG}): {e}")
+
+
+def _desktop_sessions() -> List[Tuple[int, int, str, str]]:
+    """(uid, gid, home, bus_path) for every logged-in user with a session bus."""
+    import glob, pwd
+    out = []
+    for bus in glob.glob("/run/user/*/bus"):
+        try:
+            uid = int(bus.split("/")[3])
+            if uid == 0:
+                continue
+            pw = pwd.getpwuid(uid)
+            out.append((uid, pw.pw_gid, pw.pw_dir, bus))
+        except (ValueError, KeyError, IndexError):
+            continue
+    return out
+
+
+def _notify_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _desktop_notify(title: str, body: str) -> int:
+    """Show a critical notification to every desktop session. Returns how many
+    sessions we delivered to. Never raises; never blocks the agent."""
+    import shutil
+    exe = shutil.which("notify-send")
+    if not exe:
+        return 0
+    delivered = 0
+    for uid, gid, home, bus in _desktop_sessions():
+        try:
+            r = subprocess.run(
+                [exe, "--app-name=Sentinel", "--urgency=critical",
+                 "--expire-time=15000", "--icon=dialog-warning", "--", title, body],
+                user=uid, group=gid, extra_groups=[],
+                env={"DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
+                     "XDG_RUNTIME_DIR": os.path.dirname(bus), "HOME": home,
+                     "PATH": "/usr/bin:/bin"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3, check=False)
+            if r.returncode == 0:
+                delivered += 1
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return delivered
+
+
+def report_kill(pid: int, entry, rule, killed: int, children: int) -> None:
+    """Record a real kill and tell the person at the keyboard."""
+    global _notify_last
+    cmd = redact_cmdline(entry.cmdline)
+    _log_kill({
+        "ts": time.time(), "pid": pid, "binary": entry.binary_path,
+        "cmdline": cmd[:400], "lineage": f"{entry.lineage_id:#x}",
+        "rule_id": rule.id, "rule": rule.name,
+        "killed": killed, "children": children,
+    })
+    if not NOTIFY_ENABLED:
+        return
+    with _notify_lock:
+        now = time.monotonic()
+        if now - _notify_last < _NOTIFY_MIN_GAP:
+            return
+        _notify_last = now
+    title = "Sentinel stopped a process"
+    body = _notify_escape(f"{rule.name} (rule {rule.id})\n{os.path.basename(entry.binary_path) or entry.comm}"
+                          f" · PID {pid}\n{cmd[:120]}")
+    threading.Thread(target=_desktop_notify, args=(title, body), daemon=True).start()
 
 # Eviction config
 LINEAGE_TREE_MAX = int(os.environ.get("SENTINEL_LINEAGE_MAX", "100000"))
@@ -1086,12 +1287,19 @@ def handle_exec_event(event_dict: dict):
                     effective_action = "LOG"
                     tags.append("trusted-binary")
                     print(f"[-] TRUSTED BINARY (no enforcement): {rule.name} -> PID {pid} ({binary_path})")
+                elif rule.action in ("KILL", "BLOCK", "QUARANTINE") and _in_protected_tree(entry):
+                    # Never enforce inside a package-manager tree: an interrupted
+                    # pacman/apt/dnf run can brick the server (the very thing this
+                    # product must not do). Alert only, tagged for triage.
+                    effective_action = "LOG"
+                    tags.append("package-manager-tree")
+                    print(f"[-] PACKAGE MANAGER TREE (no enforcement): {rule.name} -> PID {pid} ({binary_path})")
                 elif rule.action == "KILL":
-                    killed = kill_process(pid, entry, rule) > 0
+                    killed = bool(kill_process(pid, entry, rule))
                 elif rule.action == "BLOCK":
-                    killed = block_lineage(lineage_id, rule) > 0
+                    killed = bool(block_lineage(lineage_id, rule))
                 elif rule.action == "QUARANTINE":
-                    killed = quarantine_lineage(lineage_id, entry, rule) > 0
+                    killed = bool(quarantine_lineage(lineage_id, entry, rule))
 
                 alert = {
                     "type": "EXEC_THREAT",
@@ -1109,7 +1317,7 @@ def handle_exec_event(event_dict: dict):
                     "comm": comm,
                     "binary": binary_path,
                     "binary_path": binary_path,
-                    "cmdline": entry.cmdline,
+                    "cmdline": redact_cmdline(entry.cmdline),
                     "killed": bool(killed),
                     "action": effective_action,
                     "timestamp": time.time()
@@ -1138,7 +1346,7 @@ def handle_exec_event(event_dict: dict):
             "uid": uid,
             "binary": binary_path,
             "binary_path": binary_path,
-            "cmdline": entry.cmdline,
+            "cmdline": redact_cmdline(entry.cmdline),
             "killed": False,
             "action": "LOG",
             "timestamp": time.time()
@@ -1327,11 +1535,11 @@ def handle_file_event(event_dict: dict):
         effective_action = "LOG"
         tags.append("trusted-binary")
     elif action == "KILL" and entry is not None:
-        killed = kill_process(pid, entry, rule) > 0
+        killed = bool(kill_process(pid, entry, rule))
     elif action == "BLOCK" and entry is not None:
-        killed = block_lineage(lineage_id, rule) > 0
+        killed = bool(block_lineage(lineage_id, rule))
     elif action == "QUARANTINE" and entry is not None:
-        killed = quarantine_lineage(lineage_id, entry, rule) > 0
+        killed = bool(quarantine_lineage(lineage_id, entry, rule))
 
     alert = {
         "type": "FILE_THREAT",
@@ -1385,9 +1593,54 @@ def handle_alert_event(event_dict: dict):
 
     print(f"[!] KERNEL ALERT: {alert['tag']} lineage={alert['lineage_id']} pid={event.pid} comm={event.comm.decode('utf-8','replace')} killed={killed}")
 
-def kill_process(pid: int, entry: LineageEntry, rule: Rule):
-    """Kill the offending process and its subtree, then block that subtree."""
-    return block_lineage(entry.lineage_id, rule)
+def kill_process(pid: int, entry: LineageEntry, rule: Rule) -> int:
+    """Kill the process and its children, then block the lineage.
+
+    Returns the number of processes actually killed, so callers report a
+    truthful `killed` in telemetry. Protected (package-manager) subtrees are
+    skipped, never enforced.
+    """
+    try:
+        killed_pids = []
+        if _kill_if_same_process(pid, entry):
+            killed_pids.append(pid)
+
+        # Kill all children in lineage tree
+        for child_pid in entry.children:
+            child_entry = lineage_tree.get(child_pid)
+            if child_entry is None:
+                continue
+            if _in_protected_tree(child_entry):
+                print(f"[-] PROTECTED TREE (skip kill): PID {child_pid} descends from a package manager")
+                continue
+            if _kill_if_same_process(child_pid, child_entry):
+                killed_pids.append(child_pid)
+
+        # Block entire lineage
+        block_lineage(entry.lineage_id, rule)
+
+        cmd = redact_cmdline(entry.cmdline)[:160]
+        if DRY_RUN:
+            print(f"[dry-run] WOULD KILL lineage {entry.lineage_id:#x}: PID {pid} "
+                  f"| rule {rule.id} '{rule.name}' | {cmd}")
+            return 0
+        if not killed_pids:
+            print(f"[-] NOT KILLED lineage {entry.lineage_id:#x}: PID {pid} already gone or protected "
+                  f"| rule {rule.id} '{rule.name}' | {cmd}")
+            return 0
+
+        with stats_lock:
+            stats["killed"] += len(killed_pids)
+
+        children = len(killed_pids) - (1 if pid in killed_pids else 0)
+        print(f"[!] KILLED lineage {entry.lineage_id:#x}: PID {pid} + {children} children "
+              f"| rule {rule.id} '{rule.name}' | {cmd}")
+        report_kill(pid, entry, rule, len(killed_pids), children)
+        return len(killed_pids)
+
+    except Exception as e:
+        print(f"[-] Kill failed: {e}")
+        return 0
 
 def _lineage_subtree(root_id: int) -> Set[int]:
     """Every lineage ID that descends from root_id (including root_id)."""
@@ -1422,6 +1675,11 @@ def block_lineage(lineage_id: int, rule: Rule):
     global blocked_lineages
     ids = _lineage_subtree(lineage_id)
     ids |= _blocked_roots.get(lineage_id, set())
+    protected = {e.lineage_id for e in list(lineage_tree.values())
+                 if e.lineage_id in ids and _in_protected_tree(e)}
+    if protected:
+        ids -= protected
+        print(f"[-] PROTECTED TREE (skip block): {len(protected)} lineage(s) descend from a package manager")
     added = ids - blocked_lineages
     for lid in ids:
         blocked_lineages.add(lid)

@@ -93,7 +93,6 @@ REQUIRED_SECRETS = [
     "SENTINEL_AGENT_KEY",
     "SENTINEL_SESSION_SECRET",
     "SENTINEL_ALLOWLIST_KEY",
-    "SENTINEL_ADMIN_PASSWORD",
 ]
 for _sec in REQUIRED_SECRETS:
     if not os.getenv(_sec):
@@ -104,11 +103,19 @@ for _sec in REQUIRED_SECRETS:
 AGENT_KEY = os.getenv("SENTINEL_AGENT_KEY")
 _admin_user = os.getenv("SENTINEL_ADMIN_USER", "admin")
 _admin_pw = os.getenv("SENTINEL_ADMIN_PASSWORD")
-sa.ensure_user(_admin_user, _admin_pw, reset=False)
+# The plaintext admin password is only needed to seed the user. Once the
+# installer has scrubbed it, the scrypt hash in SQLite is authoritative; without
+# a password AND without an existing user we still refuse to boot.
+if _admin_pw and _admin_pw.startswith("CHANGE_ME"):
+    raise RuntimeError("Secret SENTINEL_ADMIN_PASSWORD still has default CHANGE_ME value — please configure it")
+if _admin_pw:
+    sa.ensure_user(_admin_user, _admin_pw)   # never overwrites an existing user
+elif not sa.user_exists(_admin_user):
+    raise RuntimeError(
+        "Missing required secret: SENTINEL_ADMIN_PASSWORD (and no dashboard user exists yet)")
 
-PUBLIC_PATHS = ("/login", "/health", "/favicon.ico")   # /metrics needs auth, see _metrics_ok
+PUBLIC_PATHS = ("/login", "/health", "/favicon.ico")   # /metrics and /api/v1/stats need auth, see _metrics_ok
 ADMIN_WRITE_PREFIXES = ("/api/v1/rules", "/api/v1/geo", "/api/v1/lineage/")
-OPEN_API = ("/api/v1/stats",)  # monitoring endpoints stay open (read-only counters)
 
 
 def _key_matches(provided: str) -> bool:
@@ -167,7 +174,7 @@ def _role_allowed(path: str, method: str, role: str) -> bool:
 def _agent_path_allowed(path: str, method: str) -> bool:
     if method == "GET":
         return path in ("/api/v1/telemetry", "/api/v1/agent/commands",
-                        "/api/v1/allowlist")
+                        "/api/v1/allowlist", "/api/v1/stream")
     if method == "POST":
         return path in ("/api/v1/telemetry", "/api/v1/agent/ack")
     return False
@@ -429,6 +436,21 @@ LINEAGE_PERSIST_INTERVAL = float(os.getenv("SENTINEL_LINEAGE_SAVE_INTERVAL", "5"
 MAINTENANCE_INTERVAL = float(os.getenv("SENTINEL_MAINTENANCE_INTERVAL", "300"))
 EVENT_RETENTION_DAYS = float(os.getenv("SENTINEL_EVENT_RETENTION_DAYS", "14"))
 INCIDENT_RETENTION_DAYS = float(os.getenv("SENTINEL_INCIDENT_RETENTION_DAYS", "90"))
+
+
+def _event_retention_seconds() -> float:
+    """Installer knob wins: SENTINEL_RETENTION_DAYS (default 30, 0 = keep
+    forever, set by the setup wizard). SENTINEL_EVENT_RETENTION_DAYS is the
+    fine-grained override used when the wizard knob is absent."""
+    raw = os.getenv("SENTINEL_RETENTION_DAYS")
+    if raw is not None:
+        try:
+            days = float(raw)
+            return 0.0 if days <= 0 else days * 86400
+        except ValueError:
+            pass
+    return EVENT_RETENTION_DAYS * 86400
+
 LINEAGE_RETENTION_HOURS = float(os.getenv("SENTINEL_LINEAGE_RETENTION_HOURS", "24"))
 LINEAGE_MEMORY_MAX = int(os.getenv("SENTINEL_LINEAGE_MEMORY_MAX", "5000"))
 _last_maintenance = 0.0
@@ -440,10 +462,12 @@ def _maintain() -> None:
     keep = STATE.get_blocked_lineages() | STATE.get_trusted_lineages()
     STATE.prune_lineage_trees(now - LINEAGE_RETENTION_HOURS * 3600,
                               LINEAGE_MEMORY_MAX, keep)
-    retention = EVENT_RETENTION_DAYS * 86400
-    sa.prune_events(retention)
-    sa.prune_auxiliary(retention)
-    incidents.prune(INCIDENT_RETENTION_DAYS * 86400)
+    retention = _event_retention_seconds()
+    if retention > 0:
+        sa.prune_events(retention)
+        sa.prune_auxiliary(retention)
+    if INCIDENT_RETENTION_DAYS > 0:
+        incidents.prune(INCIDENT_RETENTION_DAYS * 86400)
 
 
 def _persist_lineage(force: bool = False) -> None:
@@ -648,6 +672,9 @@ DASHBOARD_STATIC = {
     "login.html",
     "index.html",
     "d3.v7.min.js",
+    "theme.js",
+    "main.js",
+    "login.js",
 }
 
 @functools.lru_cache(maxsize=32)
@@ -668,11 +695,11 @@ def static_files(filename):
 @app.before_request
 def _auth_gate():
     p = request.path
-    if p == "/metrics":
+    # /metrics and /stats expose counters: require a session, the agent key,
+    # or a bearer key (Prometheus). SENTINEL_METRICS_PUBLIC=1 restores open reads.
+    if p in ("/metrics", "/api/v1/stats"):
         return None if _metrics_ok(request) else (jsonify({"error": "unauthorized"}), 401)
     if p in PUBLIC_PATHS or p.startswith(("/login", "/api/v1/login")):
-        return None
-    if any(p.startswith(o) for o in OPEN_API):
         return None
     # Agent protocol endpoints authenticate with X-Sentinel-Key, independent of
     # any browser cookie that might also be present on the connection.
@@ -683,6 +710,8 @@ def _auth_gate():
         return jsonify({"error": "unauthorized"}), 401
     if p != "/" and not p.startswith("/api/v1/"):
         return None
+    # Dashboard sessions: CSRF on every mutation, RBAC per role. The shared
+    # agent key must never be enough to change policy.
     tok = request.cookies.get(SESSION_COOKIE, "")
     claims = sa.session_claims(tok) if tok else None
     if (claims and request.method in ("POST", "PUT", "PATCH", "DELETE")
@@ -1095,12 +1124,30 @@ def api_session_revoke(jti):
     return jsonify({"ok": ok})
 
 
+# Every script lives in a same-origin file (theme.js, main.js, login.js,
+# dashboard.js, d3.v7.min.js), so script-src 'self' needs no 'unsafe-inline'
+# or 'unsafe-eval'. Inline style attributes remain (style-src 'unsafe-inline').
+CSP_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'"
+)
+
+
 @app.after_request
 def _session_and_security_headers(resp):
-    """Sliding expiry + baseline headers. Never touches the login/logout replies."""
+    """Sliding expiry + baseline security headers.
+
+    Headers apply to every response: they are harmless on JSON and the HTML
+    pages are the ones that need them. The sliding-cookie logic still skips
+    the login/logout replies (their cookie flags are set by the handler).
+    """
+    resp.headers.setdefault("Content-Security-Policy", CSP_POLICY)
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
     if request.path.startswith("/api/"):
         resp.headers.setdefault("Cache-Control", "no-store")
-        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     if request.path in ("/api/v1/login", "/api/v1/logout"):
         return resp
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -1205,6 +1252,45 @@ def api_allowlist():
         return jsonify({"error": str(e)}), 400
 
 
+TELEMETRY_CMDLINE_MAX = 4096   # keep a full shell command line, not a whole file
+TELEMETRY_NODE_ID_MAX = 128
+
+
+def _coerce_telemetry_event(data: dict) -> dict:
+    """Normalise the fields the hub relies on. Raises ValueError → HTTP 400.
+
+    The agent is the only writer, but malformed input must never reach the
+    lineage/SQLite code paths and surface as a 500.
+    """
+    for field in ("pid", "ppid"):
+        if data.get(field) is None:
+            continue
+        try:
+            data[field] = int(data[field])
+        except (TypeError, ValueError):
+            raise ValueError(f"{field} must be an integer")
+
+    mitre = data.get("mitre")
+    if mitre is not None:
+        if not isinstance(mitre, list):
+            raise ValueError("mitre must be a list of strings")
+        data["mitre"] = [str(t) for t in mitre]
+
+    cmdline = data.get("cmdline")
+    if cmdline is not None:
+        if not isinstance(cmdline, str):
+            raise ValueError("cmdline must be a string")
+        data["cmdline"] = cmdline[:TELEMETRY_CMDLINE_MAX]
+
+    node_id = data.get("node_id")
+    if node_id is not None:
+        if not isinstance(node_id, str):
+            raise ValueError("node_id must be a string")
+        data["node_id"] = node_id[:TELEMETRY_NODE_ID_MAX]
+
+    return data
+
+
 @app.route("/api/v1/telemetry", methods=["GET", "POST"])
 def telemetry():
     if request.method == "POST":
@@ -1225,6 +1311,14 @@ def telemetry():
 
         if not _check_telemetry_rate_limit(agent_key, len(events)):
             return jsonify({"error": "rate limited"}), 429
+
+        # Validate/normalise every event before any state is touched: a
+        # malformed field must answer 400, never reach lineage/SQLite as a 500.
+        for data in events:
+            try:
+                _coerce_telemetry_event(data)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
 
         accepted = 0
         rows = []

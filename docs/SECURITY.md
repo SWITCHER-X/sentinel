@@ -1,79 +1,76 @@
+<div align="center">
+
 # Security model
 
-What SENTINEL trusts, what it does not, and how to run it without becoming the
-incident. This is a single-node, self-hosted tool: you own the host, the keys
-and the updates.
+**What SENTINEL trusts, what it doesn't, and how to run it without becoming the incident.**
+
+[README](../README.md) · [Operations](OPERATIONS.md) · [Report a vulnerability](#reporting)
+
+</div>
+
+---
+
+> [!WARNING]
+> SENTINEL is a **root-level security sensor**. It runs as root, loads eBPF into
+> your kernel, and kills processes by design. Run it on hosts you own, with the
+> same care you'd give any root daemon.
+
+## Trust boundaries
+
+```mermaid
+flowchart TB
+    subgraph host["monitored host"]
+        K["kernel<br/>eBPF + LSM"]
+        A["agent<br/>root"]
+        H["hub<br/>user sentinel"]
+        DB[("SQLite<br/>/var/lib/sentinel")]
+    end
+    B["browser"] -->|"HTTPS via proxy<br/>session + CSRF"| H
+    H -->|"X-Sentinel-Key<br/>commands"| A
+    A -->|"events"| H
+    H --> DB
+    K -->|"exec · connect · open"| A
+    A -->|"SIGKILL"| K
+    U["updater<br/>systemd, root"] -->|"git fetch + verify"| H
+
+    classDef root fill:#b23b3222,stroke:#b23b32,color:#e7edf3
+    class A,U root
+```
 
 ## Assets
 
 | Asset | Where | Sensitivity |
-|---|---|---|
-| Agent key | `/etc/sentinel/sentinel.env` | can submit telemetry; cannot change policy |
-| Admin password | same file (plaintext) + scrypt hash in SQLite | full console access |
-| Session/CSRF secret | same file | can forge sessions/CSRF if leaked |
-| Allowlist signing key | same file | can sign trusted-binary lists and agent directives |
+| :--- | :--- | :--- |
+| Agent key | `/etc/sentinel/sentinel.env` | submit telemetry; cannot change policy |
+| Admin password | scrypt hash in SQLite; plaintext scrubbed from the env file after the first verified install | full console access |
+| Session/CSRF secret | env file | forge sessions if leaked |
+| Allowlist signing key | env file | sign trusted-binary lists |
 | Telemetry / lineage DB | `/var/lib/sentinel/sentinel.db` | process trees, commands, hosts |
-| Root updater | `sentinel-update.service` + sudoers rule | runs git as root |
+| Release signing key | offline (public half in `docs/signing-key.pub`) | signs tags the updater trusts |
 
-The env file is `root:sentinel` mode `600` (systemd reads it as root). The state
-directory is `sentinel:sentinel` mode `750`. `/etc/sentinel` is sticky and only
-`rules.yaml`/`geo_rules.json` are owned by the hub user; `sentinel.env` and
-`trusted_binaries.json` stay root-owned, so a compromised hub can edit policy
-files but cannot replace the secrets or the trust list.
+> [!TIP]
+> Protect the env file (`root:sentinel`, `600`) and the state dir
+> (`sentinel:sentinel`, `750`). Back both up — losing the env file loses the
+> keys and secrets (the admin password survives as a SQLite hash).
 
-Back up `/etc/sentinel/` and `/var/lib/sentinel/sentinel.db`; losing the env file
-loses the plaintext password (the DB hash still works).
-
-## Trust boundaries
+## Trust boundaries in detail
 
 1. **Kernel → agent.** The agent runs as **root** with `CAP_BPF`,
-   `CAP_PERFMON`, `CAP_SYS_ADMIN`, `NoNewPrivileges=no` because eBPF LSM hooks
-   require it. This is a deliberate, documented trade: the sensor is as
-   privileged as the thing it protects. Harden the host (secure boot, lockdown,
-   signed kernel) around it.
-2. **Agent → hub.** `X-Sentinel-Key` over HTTP. On localhost this is fine. For
-   any other network path, wrap the hub in TLS — the key is a bearer credential
-   and telemetry contains command lines.
-3. **Browser → hub.** HMAC-signed session cookie (`HttpOnly`, `SameSite=Strict`,
-   `Secure` when TLS), absolute (12 h) + idle (45 min) expiry, sliding refresh
-   that keeps the original absolute cap, server-side revocation on logout, CSRF
-   on every admin write (token derived from the stable session id, so a sliding
-   refresh does not break an open page). Passwords are scrypt (N=2^15, r=8, p=1)
-   with per-hash parameters and rehash-on-login; login has exponential lockout per
-   IP and username and a constant-cost unknown-user path.
-4. **Updater.** `sentinel-update.service` runs as root and fetches a git ref.
-   That is the highest-value target in the system: treat the update ref as
-   production code. With `SENTINEL_UPDATE_VERIFY=1`, the updater runs
-   `git verify-tag`/`git verify-commit` on the resolved commit (including
-   fetching a tag ref when the ref names one) and aborts before building on a
-   missing/invalid signature. Cutover snapshots the previous tree and units and
-   rolls back on failure.
-
-## Fail-safe defaults
-
-- **Learn mode is the default** for a fresh database and until the hub sends a
-  verified directive selecting enforce. In learn mode every action is downgraded
-  to logging. Mode transitions reconcile the kernel blocked map: learn clears it
-  (persisted intent kept for a later enforce), enforce re-applies it. A restarted
-  agent starts in learn and never restores persisted kernel blocks until a
-  verified enforce directive arrives. `SENTINEL_DRY_RUN=1` skips all kernel map
-  writes as well as signals.
-- Blocked lineages are enforced at exec in the kernel; operator unblock lifts
-  the userspace-known subtree and is always available. Block state persists.
-- Kernel `KILL` scope is the offending process's lineage **subtree**, not its
-  ancestors — a compromised web worker does not take down the server master.
-- PID 1, the agent PID, its parent and `SENTINEL_PROTECTED_COMMS` are never
-  killed; PID reuse is guarded by comparing `/proc/<pid>/stat` start time.
-- Only the agent PID is shielded by the `protected_pids` kernel map. Trusting
-  common binaries (bash, python3, …) must not make their processes unkillable by
-  an administrator.
-- FIM rules are ALERT-only; editing `/etc/passwd`/`/etc/shadow` by `useradd` or
-  `chpasswd` is not a killable event.
+   `CAP_PERFMON`, `CAP_SYS_ADMIN`, `NoNewPrivileges=no` — eBPF LSM hooks require
+   it. The sensor is as privileged as the thing it protects; harden the host
+   (secure boot, lockdown, signed kernel) around it.
+2. **Agent → hub.** `X-Sentinel-Key` over HTTP. Localhost is fine. For anything
+   else, terminate TLS in front of the hub — the key is a bearer credential and
+   telemetry contains command lines.
+3. **Browser → hub.** HMAC-signed session cookie (`HttpOnly`,
+   `SameSite=Strict`, `Secure` with TLS), absolute + idle expiry, sliding refresh,
+   server-side revocation, CSRF on every admin write, exponential login lockout.
+4. **Updater.** `sentinel-update.service` runs git as root. Treat the update ref
+   as production code.
 
 ## TLS in front of the hub
 
-The hub binds `127.0.0.1` and speaks plain HTTP. Put a reverse proxy in front and
-keep `SENTINEL_BIND=127.0.0.1` (never `0.0.0.0` on an untrusted network).
+The hub binds `127.0.0.1` and speaks plain HTTP. Terminate TLS in a reverse proxy:
 
 ```nginx
 server {
@@ -93,81 +90,101 @@ server {
 }
 ```
 
-Behind a proxy, set `SENTINEL_TRUST_PROXY=1` and
-`SENTINEL_SESSION_COOKIE_SECURE=1`. Do **not** set `SENTINEL_TRUST_PROXY` when the hub is
-directly exposed: a client could then spoof its address.
+> [!CAUTION]
+> Set `SENTINEL_TRUST_PROXY=1` **only** behind a proxy. When the hub is directly
+> exposed, honouring `X-Forwarded-For` would let clients spoof their address and
+> bypass the login lockout.
 
 ## Self-update trust
 
-By default the updater fetches `SENTINEL_UPDATE_REF` (the checked-out branch or
-exact tag at install time). That means push access to the branch equals root on
-every sibling install.
+The updater fetches `SENTINEL_UPDATE_REF`. `SENTINEL_UPDATE_VERIFY` defaults to
+`1`: the fetched ref must carry a valid signature (`git verify-tag` /
+`git verify-commit`) or the update **aborts before building**.
 
-Recommended production posture:
+| Setting | Effect |
+| :--- | :--- |
+| `SENTINEL_UPDATE_REF=v1.0.0-alpha` | pinned release tag |
+| `SENTINEL_UPDATE_VERIFY=1` | signature required (default in fresh installs) |
+| branch install | verification off + explicit warning |
+| remove `/etc/sudoers.d/sentinel-update` | disable dashboard-triggered updates entirely |
 
-1. Pin the ref to a release tag:
-   `SENTINEL_UPDATE_REF=v1.0.0-alpha`
-2. Enable verification: `SENTINEL_UPDATE_VERIFY=1` — the updater verifies the
-   resolved commit/tag before building anything.
-3. Keep the signing key off the host; use the same key the tag was signed with
-   (`git tag -v` locally before pushing).
-4. If you cannot sign tags yet, remove `/etc/sudoers.d/sentinel-update` so only a
-   human with root can update.
+The installer writes `/etc/sentinel/allowed_signers` from
+`docs/signing-key.pub` and points git at it:
+
+```
+SHA256:5wCBDa/K3kXd1qsYl6CT/YXcmw6jorMjwOgOOZUO5YU
+```
+
+> [!WARNING]
+> Compare that fingerprint out of band before trusting a release. The alpha key
+> was generated on the maintainer's build host — rotate to an offline key before
+> GA. A key shipped by the same repo it protects only proves integrity against
+> channel compromise, not against a compromised repository.
 
 ## Login hardening
 
 - Change the generated password after install; use a password manager.
-- Lockout is exponential per IP and username (30 s at the fifth failure, doubling
-  to 15 min). Ensure the hub hears the real client IP behind a proxy
-  (`SENTINEL_TRUST_PROXY=1`).
-- Sessions expire absolutely (12 h), on idle (45 min) and are revoked on logout.
+- Lockout is exponential per IP (30 s doubling to 15 min) — ensure the hub sees
+  the real client IP behind a proxy.
+- Sessions expire absolutely (12 h), on idle (45 min), and are revoked on logout.
   Rotate `SENTINEL_SESSION_SECRET` to invalidate every session.
+- Accounts carry roles — `admin` (users, policy, updates), `operator` (triage,
+  block/trust, incidents) and `viewer` (read-only) — checked server-side on
+  every request, so changes take effect immediately. The last enabled admin
+  cannot be demoted, disabled or deleted.
+- Optional TOTP two-factor (RFC 6238, SHA1/30 s) with a persisted last-used
+  step that rejects replays. Recovery codes are random, stored only as SHA-256
+  tokens and consumed on use. The password step issues a short-lived signed MFA
+  challenge; no session exists until the second factor succeeds.
+- Sessions are tracked server-side: password change, disable, delete or an
+  admin's explicit revoke ends them, and password changes also invalidate older
+  tokens by issue time. Users can list and revoke their own sessions.
+- Locked out? `tools/admin_recovery.py` (root, offline) resets passwords/2FA and
+  roles; `install.sh --reset-credentials` re-seeds the bootstrap admin.
+- Incident reports embed telemetry and command lines (secrets redacted); files
+  are mode 0640 under `/var/lib/sentinel/reports`, and report endpoints require
+  a session (generation/status changes require operator or admin).
+- CVE definitions are fetched from a configured HTTPS feed with size/time
+  limits, validated and written atomically; a failed update keeps the previous
+  definitions. Feed content is untrusted data and never generates or modifies
+  detection rules.
 
 ## What the agent can and cannot do
 
-- Can: read kernel events, send telemetry, receive block/unblock/trust/mode
-  directives and the signed allowlist, SIGKILL a pid (verified by `start_time` to
-  avoid PID-reuse kills), block a lineage subtree in the kernel, and shield its
-  own PID via the `protected_pids` LSM hook.
-- Cannot: read files, exfiltrate data, execute arbitrary commands from the hub —
-  the command surface is a fixed verb list with fixed effects.
-- Safety rails: PID 1 and the agent itself are never killed; a missing recorded
-  start time means no kill; learn mode downgrades every action to logging;
-  `SENTINEL_DRY_RUN=1` prevents all signals and map changes.
+| It can | It cannot |
+| :--- | :--- |
+| read kernel events | read arbitrary files |
+| send telemetry | exfiltrate data |
+| receive block/trust/mode commands | execute arbitrary shell commands from the hub |
+| SIGKILL a pid (start-time verified) | kill PID 1, itself, or its parent shell |
+| protect its own pid via `task_kill` | change its own policy rules |
 
-## Hub hardening
+Safety rails: PID 1 and the agent are never killed; a missing recorded start time
+means no kill (PID-reuse guard); learn mode downgrades every action to logging.
+Package-manager trees (`SENTINEL_PROTECTED_TREES`: pacman, apt, dnf, yum, zypper
+and descendants) are never killed or blocked — enforcement is downgraded to a
+tagged alert, so a system update can't be bricked mid-transaction. Command lines
+in telemetry and reports pass through `redact_cmdline` (passwords, tokens, keys,
+`user:pass@` URLs become `[REDACTED]`).
 
-- Console responses carry CSP (`default-src 'self'`, inline scripts/styles
-  allowed), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Permissions-Policy`.
-- Admin writes require a session and CSRF; the agent key cannot change policy.
-  Rule/geo documents are validated structurally and written atomically.
-- Telemetry ingest is batched (max 500 events/request) and rate-limited
-  (`SENTINEL_TELEMETRY_RATE` events/minute); request body cap is 1 MiB.
-- SSE streams are capped per process (`SENTINEL_STREAM_MAX_CLIENTS`).
-- SQLite uses WAL + busy timeout; connections are closed on every path; events
-  and audit rows are pruned by retention.
-- CVE definitions are fetched from a configured HTTPS feed with size/time limits,
-  validated and written atomically; old definitions survive a failed update.
-  Feed content is treated as untrusted data and never generates or modifies
-  detection rules.
-- Roles are enforced on every request: viewer is read-only, operator can
-  block/trust lineages and work incidents, admin controls users, policy, updates
-  and session revocation. The last enabled admin cannot be demoted, disabled or
-  deleted.
-- Optional TOTP 2FA uses RFC 6238 (SHA1/30s) with a persisted last-used step to
-  reject replays. Recovery codes are random, stored only as SHA-256 tokens and
-  consumed on use. The password step creates no session; a short-lived signed
-  MFA challenge is required before the second-factor endpoint.
-- Sessions are tracked server-side and revoked on logout, password change,
-  disable/delete, or explicit admin action. Password changes also invalidate
-  older tokens by issue time.
-- Incident reports contain telemetry and command lines; files are mode 0640
-  under `/var/lib/sentinel/reports` (sentinel-owned). Report API endpoints
-  require a session; generation/status changes require operator/admin.
+## Known limits
+
+Alpha trade-offs, accepted on purpose and scheduled to change:
+
+| Limit | What it means | Mitigation / status |
+| :--- | :--- | :--- |
+| One shared `X-Sentinel-Key` for all agents | any holder can inject events and spoof `node_id` | rotate the key; per-agent keys are planned |
+| Plain HTTP between agent and hub | the key and command lines are readable on the wire unless you add TLS | terminate TLS in front of the hub (see above) or keep it on localhost |
+| Release signing key is an alpha key from the maintainer's build host | a compromised build host can sign a release the updater trusts | verify the fingerprint out of band; rotate to an offline key before GA |
+| Single-node design | no cross-host correlation | multi-host needs per-agent keys; planned |
+
+> [!NOTE]
+> These are known design limits, not hidden bugs. Rotating the agent key and
+> terminating TLS covers most of the exposure until per-agent keys land.
 
 ## Reporting
 
-This is an alpha project. If you find a vulnerability, open a private security
-advisory on the GitHub repository rather than a public issue. Include the commit,
-kernel version and a reproduction. There is no bug bounty.
+> [!IMPORTANT]
+> Open a **private security advisory** on the GitHub repository — not a public
+> issue. Include the commit, kernel version and a reproduction. There is no bug
+> bounty; this is an alpha project.

@@ -152,3 +152,38 @@ def test_signature_failure_aborts_update(monkeypatch):
     except subprocess.CalledProcessError:
         return
     raise AssertionError("unsigned commit must not pass verification")
+
+
+def test_verify_defaults_to_fail_closed(monkeypatch):
+    """An unset switch must mean 'require signatures', not 'skip them'."""
+    import importlib
+
+    monkeypatch.delenv("SENTINEL_UPDATE_VERIFY", raising=False)
+    reloaded = importlib.reload(su)
+    assert reloaded.VERIFY is True
+    monkeypatch.undo()
+
+
+def test_unsigned_update_aborts_before_build(tmp_path, monkeypatch):
+    """A failed signature must stop the pipeline before anything is built."""
+    import subprocess
+
+    builds = []
+    monkeypatch.setattr(su, "load_env_file", lambda *a, **k: None)
+    monkeypatch.setattr(su, "VARLIB", tmp_path)
+    monkeypatch.setattr(su, "LOCK_FILE", tmp_path / "update.lock")
+    monkeypatch.setattr(su, "STAGING", tmp_path / "staging")
+    monkeypatch.setattr(su, "read_meta", lambda *a, **k: {"commit": "old"})
+    monkeypatch.setattr(su, "report", lambda *a, **k: None)
+    monkeypatch.setattr(su, "status", lambda *a, **k: None)
+    monkeypatch.setattr(su, "stop_staged", lambda *a, **k: None)
+    monkeypatch.setattr(su, "fetch", lambda: "deadbeef")
+
+    def reject(commit):
+        raise subprocess.CalledProcessError(1, ["git", "verify-commit", commit])
+
+    monkeypatch.setattr(su, "verify_signature", reject)
+    monkeypatch.setattr(su, "build", lambda: builds.append("build"))
+
+    assert su.main(["--force"]) == 1
+    assert builds == [], "nothing may be built for an unverified commit"

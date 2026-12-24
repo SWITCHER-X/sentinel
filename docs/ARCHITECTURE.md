@@ -183,7 +183,8 @@ by default; `SENTINEL_REDIS_URL` enables shared state and `SENTINEL_WORKERS > 1`
 
 `/health` (public minimal; authenticated detail), `/metrics` (session/key),
 `/api/v1/login`, `/login/totp`, `/logout`, `/csrf`, `/me`, `/me/sessions`,
-`/me/password`, `/me/totp/*`, `/users*`, `/sessions*`, `/incidents*`, `/stats` (open read-only), `/telemetry`
+`/me/password`, `/me/totp/*`, `/users*`, `/sessions*`, `/incidents*`,
+`/stats` (session or agent key), `/telemetry`
 (GET session/key, POST agent key), `/lineage`, `/lineage/<id>` +
 `/block|/unblock|/trust|/untrust`, `/mode`, `/rules`, `/geo`, `/allowlist`,
 `/diagnostics`, `/agent/commands`, `/agent/ack`, `/cve`, `/cve/update`,

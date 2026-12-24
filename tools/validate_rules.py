@@ -204,7 +204,9 @@ class RuleValidator:
             # Check for potentially slow patterns
             if '.*' in pattern and pattern.count('.*') > 3:
                 warnings.append("Pattern has many .* - may be slow")
-            if '(.*' in pattern or '(.+' in pattern:
+            # Ignore escaped literal parens: \( is data, not a group opener.
+            group_scan = pattern.replace('\\(', '\x00').replace('\\)', '\x00')
+            if '(.*' in group_scan or '(.+' in group_scan:
                 warnings.append("Pattern has capturing groups - non-capturing (?:...) preferred")
 
         self.results.append(ValidationResult(
