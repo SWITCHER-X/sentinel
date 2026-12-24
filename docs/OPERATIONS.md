@@ -150,6 +150,23 @@ retention for your audit requirements.
 | disk free on `/var/lib` | > 200 MB | below → prune/rotate DB or lower retention |
 | SSE client count | below `SENTINEL_STREAM_MAX_CLIENTS` | 503 on `/api/v1/stream` → raise cap/threads |
 
+## CVE definitions
+
+The global CVE intelligence (CISA KEV) is refreshed by
+`sentinel-cve-update.timer` (`update_cve_definitions.py --if-due`, 12h window).
+Check or refresh manually:
+
+```bash
+systemctl status sentinel-cve-update.timer
+sudo -u sentinel python3 /opt/sentinel/tools/update_cve_definitions.py --status
+sudo -u sentinel python3 /opt/sentinel/tools/update_cve_definitions.py --query "apache"
+```
+
+A failed download keeps the previous definitions and is logged in the journal.
+Use `SENTINEL_CVE_FEED_URL` for a mirror, `SENTINEL_CVE_UPDATE_HOURS` to change
+the freshness window. These definitions are advisory: they do not change or
+enforce detection rules.
+
 ## Scaling
 
 Single-node is the default (in-memory + SQLite). Set `SENTINEL_REDIS_URL` to

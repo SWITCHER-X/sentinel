@@ -439,6 +439,14 @@ int BPF_PROG(bprm_check_security_lsm, struct linux_binprm *bprm) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     u32 ppid = BPF_CORE_READ(task, real_parent, tgid);
     u32 pid = bpf_get_current_pid_tgid() >> 32;
+    // User pages for the exec filename may not be faulted in yet when the
+    // sys_enter tracepoint runs (probe_read is non-faulting). By this hook the
+    // kernel has copied the path into bprm->filename, so backfill it.
+    struct lineage_entry_t *pending = bpf_map_lookup_elem(&pending_exec, &pid);
+    if (pending && pending->binary_path[0] == 0) {
+        bpf_probe_read_kernel_str(pending->binary_path, MAX_PATH_LEN,
+                                  BPF_CORE_READ(bprm, filename));
+    }
     struct lineage_entry_t *parent = launcher_entry(pid, ppid);
     if (!parent || !is_lineage_blocked(parent->lineage_id))
         return 0;
@@ -618,6 +626,9 @@ static __always_inline int handle_exec_exit(struct trace_event_raw_sys_exit *ctx
     }
 
     bpf_get_current_comm(&e->comm, sizeof(e->comm));
+    if (e->binary_path[0] == 0) {
+        __builtin_memcpy(e->binary_path, e->comm, 16);
+    }
     bpf_map_update_elem(&lineage_map, &pid, e, BPF_ANY);
     bpf_map_update_elem(&lineage_by_id, &e->lineage_id, e, BPF_ANY);
 

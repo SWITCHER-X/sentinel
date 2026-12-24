@@ -100,8 +100,10 @@ PROGRESS=0
 REQUIRED_SRC=(Makefile requirements.txt tools/serve.py tools/self_update.py
   collector/sentinel_hub_lineage.py collector/sentinel_auth.py
   collector/sentinel_diagnostics.py collector/state.py
+  collector/sentinel_cve.py tools/update_cve_definitions.py
   config/rules.yaml config/geo_rules.json config/trusted_binaries.json
-  deploy/sentinel-hub.service deploy/sentinel-update.service)
+  deploy/sentinel-hub.service deploy/sentinel-update.service
+  deploy/sentinel-cve-update.service deploy/sentinel-cve-update.timer)
 if [[ $HUB_ONLY -eq 0 ]]; then
   REQUIRED_SRC+=(agent/sentinel_lineage_agent.py ebpf/sentinel_lineage_core.bpf.c
     ebpf/vmlinux.h ebpf/sentinel_loader.c deploy/sentinel-agent.service)
@@ -527,6 +529,7 @@ step_ok "config in $ETC"
 step "Installing and starting services"
 # Management CLI: a symlink so `sentinelctl` resolves the repo root correctly.
 chmod 755 "$OPT/tools/sentinelctl.py" 2>/dev/null || true
+chmod 755 "$OPT/tools/update_cve_definitions.py" 2>/dev/null || true
 ln -sfn "$OPT/tools/sentinelctl.py" /usr/local/bin/sentinelctl
 note "installed command: sentinelctl"
 
@@ -535,7 +538,11 @@ if command -v systemctl >/dev/null 2>&1; then
   SYSTEMD=1
   install -m 644 "$SRC_DIR/deploy/sentinel-hub.service" /etc/systemd/system/
   install -m 644 "$SRC_DIR/deploy/sentinel-update.service" /etc/systemd/system/
+  install -m 644 "$SRC_DIR/deploy/sentinel-cve-update.service" /etc/systemd/system/
+  install -m 644 "$SRC_DIR/deploy/sentinel-cve-update.timer" /etc/systemd/system/
   systemctl daemon-reload
+  systemctl enable --now sentinel-cve-update.timer >/dev/null 2>&1 \
+    || note "WARN: could not enable sentinel-cve-update.timer (CVE definitions will not auto-refresh)"
   systemctl enable --now sentinel-hub
   # wait for the hub to actually answer: the agent's first POST should land
   HUB_UP=0

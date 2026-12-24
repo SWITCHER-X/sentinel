@@ -21,11 +21,14 @@ echo "[*] Stopping services…"
 if [[ $SYSTEMD -eq 1 ]]; then
   systemctl disable --now sentinel-agent 2>/dev/null || true
   systemctl disable --now sentinel-hub 2>/dev/null || true
+  systemctl disable --now sentinel-cve-update.timer 2>/dev/null || true
   systemctl stop sentinel-update 2>/dev/null || true
 fi
 rm -f /etc/systemd/system/sentinel-hub.service \
       /etc/systemd/system/sentinel-agent.service \
-      /etc/systemd/system/sentinel-update.service
+      /etc/systemd/system/sentinel-update.service \
+      /etc/systemd/system/sentinel-cve-update.service \
+      /etc/systemd/system/sentinel-cve-update.timer
 if [[ $SYSTEMD -eq 1 ]]; then
   systemctl daemon-reload 2>/dev/null || true
   systemctl reset-failed sentinel-hub sentinel-agent sentinel-update 2>/dev/null || true

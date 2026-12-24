@@ -35,6 +35,7 @@ import sys as _sys
 _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sentinel_auth as sa  # noqa: E402
 import sentinel_diagnostics as diag  # noqa: E402
+import sentinel_cve as cve_intel  # noqa: E402
 
 # ─── State Backend ───
 from state import create_state_backend  # noqa: E402
@@ -945,7 +946,38 @@ def api_diagnostics():
 
 @app.route("/api/v1/stats", methods=["GET"])
 def stats():
-    return jsonify(STATE.get_stats())
+    data = STATE.get_stats()
+    try:
+        data["cve"] = cve_intel.summary()
+    except Exception:
+        data["cve"] = {"count": 0, "fetched_at": None}
+    return jsonify(data)
+
+
+@app.route("/api/v1/cve", methods=["GET"])
+def api_cve():
+    """Local CVE intelligence (CISA KEV) search; advisory metadata only."""
+    try:
+        q = request.args.get("q", "")
+        limit = request.args.get("limit", "50")
+        offset = request.args.get("offset", "0")
+        return jsonify(cve_intel.search(q, limit=limit, offset=offset))
+    except Exception as e:
+        return jsonify({"error": str(e)[:200]}), 500
+
+
+@app.route("/api/v1/cve/update", methods=["POST"])
+def api_cve_update():
+    """Admin-triggered CVE definitions refresh from the configured feed."""
+    tok = request.cookies.get(SESSION_COOKIE, "")
+    if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
+        return jsonify({"error": "forbidden"}), 403
+    try:
+        result = cve_intel.update_definitions(force=True)
+    except cve_intel.CveUpdateError as e:
+        return jsonify({"error": str(e)[:300]}), 502
+    sa.audit("admin", "cve.update", f"count={result.get('count')}")
+    return jsonify({"ok": True, **result})
 
 
 def _wire_tree(tree, lineage_id):

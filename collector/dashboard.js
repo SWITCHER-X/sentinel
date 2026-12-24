@@ -19,6 +19,7 @@ class SentinelDashboard {
       timeRange: 'live',
       hosts: new Map(),
       stats: null,
+      cve: null,
       sse: null,
       sseAttempts: 0,
       sseTimer: null,
@@ -607,6 +608,7 @@ class SentinelDashboard {
   }
 
   updateStatsUI(data) {
+    this.state.cve = data.cve || null;
     const set = (sel, val) => { const n = this.$(sel); if (n) n.textContent = val; };
     set('[data-stat-uptime]', this.fmt.uptime(data.uptime_seconds));
     set('[data-stat-nodes]', this.fmt.number(data.active_nodes ?? 1));
@@ -633,14 +635,26 @@ class SentinelDashboard {
       : 0;
     const stale = latest && (now - latest) > 300
       ? `last event ${this.fmtAge(latest)}` : null;
+    const cveCount = this.state.cve?.count ? `CVE ${this.state.cve.count}` : null;
     el.textContent = [
       conn,
       `${evRate} events/min`,
       `${hosts} host${hosts !== 1 ? 's' : ''}`,
       `${lineages} lineage${lineages !== 1 ? 's' : ''}`,
       crit ? `${crit} critical` : null,
+      cveCount,
       stale
     ].filter(Boolean).join(' · ');
+  }
+
+  async updateCveDefinitions() {
+    try {
+      const r = await this.api('/cve/update', { method: 'POST', body: '{}' });
+      this.showToast(`CVE definitions updated: ${r.count} (${r.catalog_version || 'latest'})`, 'success');
+      this.fetchStats();
+    } catch (e) {
+      this.showToast(`CVE update failed: ${e.message}`, 'error');
+    }
   }
 
   estimateEventRate() {
@@ -1648,7 +1662,8 @@ class SentinelDashboard {
       { group: 'View', label: 'Investigation mode (full detail)', keywords: 'investigation investigate deep debug view mode', action: () => this.setViewMode('investigation') },
       { group: 'View', label: 'Toggle lineage graph', keywords: 'graph trees visualization', action: () => this.toggleGraph() },
       { group: 'View', label: 'Toggle lineage sidebar', keywords: 'sidebar lineages list', action: () => this.toggleSidebar() },
-      { group: 'Actions', label: 'Install updates from git', keywords: 'update upgrade git deploy', action: () => this.startUpdate() }
+      { group: 'Actions', label: 'Install updates from git', keywords: 'update upgrade git deploy', action: () => this.startUpdate() },
+      { group: 'Actions', label: 'Update CVE definitions (CISA KEV)', keywords: 'cve vulnerability kev definitions intel update', action: () => this.updateCveDefinitions() }
     );
     return items;
   }

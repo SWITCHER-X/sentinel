@@ -147,6 +147,10 @@ Recommended production posture:
 - SSE streams are capped per process (`SENTINEL_STREAM_MAX_CLIENTS`).
 - SQLite uses WAL + busy timeout; connections are closed on every path; events
   and audit rows are pruned by retention.
+- CVE definitions are fetched from a configured HTTPS feed with size/time limits,
+  validated and written atomically; old definitions survive a failed update.
+  Feed content is treated as untrusted data and never generates or modifies
+  detection rules.
 
 ## Reporting
 

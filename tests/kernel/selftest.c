@@ -88,7 +88,9 @@ int main(int argc, char **argv) {
     CHECK(ls != NULL, "exec of /bin/ls observed");
     if (ls) {
         CHECK(!strcmp(ls->cmdline, "/bin/ls -la /tmp"), "full argv captured (\"/bin/ls -la /tmp\")");
-        for (int i = 0; i < nev; i++) if (ev[i].pid == ls->ppid) sh = &ev[i];
+        // The shell may tail-exec its last command after ls, reusing its pid
+        // with a new lineage id. Compare against the earliest parent event.
+        for (int i = 0; i < nev; i++) if (ev[i].pid == ls->ppid) { sh = &ev[i]; break; }
         CHECK(sh && ls->parent_lineage_id == sh->lineage_id, "child's parent_lineage_id == parent's lineage_id");
         CHECK(ls->lineage_id != 0 && ls->lineage_id != ls->parent_lineage_id, "child gets its own lineage_id");
     }

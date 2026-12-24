@@ -126,6 +126,25 @@ class HubSafety(unittest.TestCase):
         self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
 
+    def test_cve_definitions_endpoints(self):
+        sample = {"schema": 1, "count": 1, "total": 1, "offset": 0, "limit": 50,
+                  "source": "test", "fetched_at": 1.0, "catalog_version": "2024.01",
+                  "date_released": "", "entries": [{"cve": "CVE-2024-1234"}]}
+        with mock.patch.object(hub.cve_intel, "search", return_value=sample) as search:
+            r = self.c.get("/api/v1/cve?q=citrix&limit=5")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json()["entries"][0]["cve"], "CVE-2024-1234")
+            self.assertEqual(search.call_args[0][0], "citrix")
+        summary = {"status": "updated", "count": 2, "catalog_version": "2024.01"}
+        with mock.patch.object(hub.cve_intel, "update_definitions", return_value=summary):
+            r = self.c.post("/api/v1/cve/update", headers=self.h, json={})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json()["count"], 2)
+            r = self.c.post("/api/v1/cve/update", json={})
+            self.assertEqual(r.status_code, 403)
+        stats = self.c.get("/api/v1/stats").get_json()
+        self.assertIn("cve", stats)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

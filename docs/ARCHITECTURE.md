@@ -159,6 +159,12 @@ by default; `SENTINEL_REDIS_URL` enables shared state and `SENTINEL_WORKERS > 1`
   wakeups.
 - **Diagnostics** (`collector/sentinel_diagnostics.py`): reads BTF/tracefs/LSM,
   units, key equality, DB writability and telemetry age; read-only.
+- **CVE definitions** (`collector/sentinel_cve.py`): fetches and validates the
+  CISA KEV JSON feed into a local atomic file
+  (`/var/lib/sentinel/cve_definitions.json`), searchable via `/api/v1/cve`.
+  `sentinel-cve-update.timer` runs `tools/update_cve_definitions.py --if-due`
+  every 12 hours; a manual refresh is available from the API/CLI. The data is
+  advisory metadata only and never mutates detection rules.
 
 ## API summary
 
@@ -166,7 +172,8 @@ by default; `SENTINEL_REDIS_URL` enables shared state and `SENTINEL_WORKERS > 1`
 `/api/v1/login`, `/logout`, `/csrf`, `/stats` (open read-only), `/telemetry`
 (GET session/key, POST agent key), `/lineage`, `/lineage/<id>` +
 `/block|/unblock|/trust|/untrust`, `/mode`, `/rules`, `/geo`, `/allowlist`,
-`/diagnostics`, `/agent/commands`, `/agent/ack`, `/stream`, `/system/update`.
+`/diagnostics`, `/agent/commands`, `/agent/ack`, `/cve`, `/cve/update`,
+`/stream`, `/system/update`.
 
 ## Scaling and limits
 

@@ -225,6 +225,35 @@ silenced.
   it; see [docs/SECURITY.md](docs/SECURITY.md).
 </details>
 
+## Global CVE definitions (CISA KEV)
+
+SENTINEL keeps a local, searchable copy of the global **CISA Known Exploited
+Vulnerabilities (KEV)** catalog so operators can see which exploited CVEs are
+known while triaging an alert. `sentinel-cve-update.timer` refreshes it every
+12 hours (with a randomized delay); the first run happens ~3 minutes after boot.
+
+```bash
+# CLI (manual or timer)
+python3 tools/update_cve_definitions.py --if-due
+python3 tools/update_cve_definitions.py --query "citrix"
+python3 tools/update_cve_definitions.py --status
+```
+
+The dashboard palette has **Update CVE definitions (CISA KEV)** and the footer
+shows the local definition count. API:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/cve?q=&limit=&offset=` | search local CVE definitions (session/agent) |
+| POST | `/api/v1/cve/update` | force a validated refresh (session + CSRF) |
+
+The update is fail-safe: the feed is size-capped, validated, normalized and
+written atomically; a failed fetch leaves the previous definitions untouched.
+CVE data is **advisory metadata only** — detection rules are never auto-generated
+from an external feed, because that would create false positives. Configure with
+`SENTINEL_CVE_FEED_URL`, `SENTINEL_CVE_DEFINITIONS`, `SENTINEL_CVE_UPDATE_HOURS`
+and `SENTINEL_CVE_TIMEOUT`.
+
 ## Troubleshooting
 
 <details>
@@ -343,6 +372,10 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | `SENTINEL_MAINTENANCE_INTERVAL` | seconds between prune/checkpoint runs (default 300) |
 | `SENTINEL_NODE_ID` | host label shown in the console (defaults to hostname) |
 | `SENTINEL_SYNC_INTERVAL` | agent poll interval for hub directives/mode changes, seconds (default 5) |
+| `SENTINEL_CVE_FEED_URL` | CVE definitions feed (default CISA KEV JSON) |
+| `SENTINEL_CVE_DEFINITIONS` | local definitions file (default `/var/lib/sentinel/cve_definitions.json`) |
+| `SENTINEL_CVE_UPDATE_HOURS` | refresh window in hours (default 12) |
+| `SENTINEL_CVE_TIMEOUT` | CVE feed fetch timeout seconds (default 20) |
 | `SENTINEL_DRY_RUN` | agent logs what it would kill/block, never signals or touches maps |
 | `SENTINEL_PROTECTED_COMMS` | comma-separated comms never killed (PID 1, agent, parent always protected) |
 </details>
@@ -369,6 +402,7 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | GET/POST | `/api/v1/system/update` | update status / start staged update |
 | GET | `/api/v1/stream` | SSE live feed (session) |
 | POST | `/api/v1/agent/ack` | agent acknowledges one-shot unblock commands (agent key) |
+| GET/POST | `/api/v1/cve` `/api/v1/cve/update` | search / refresh CVE definitions |
 | GET | `/health` | liveness for the staged cutover |
 | GET | `/metrics` | Prometheus metrics (session or agent key) |
 </details>

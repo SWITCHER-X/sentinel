@@ -66,7 +66,8 @@ STAGING = Path(os.getenv("SENTINEL_STAGING", "/opt/sentinel.staging"))
 ROLLBACK = Path(os.getenv("SENTINEL_ROLLBACK", str(VARLIB / "update" / "rollback")))
 META = HOME / ".install-meta"
 SYSTEMD_DIR = Path(os.getenv("SENTINEL_SYSTEMD_DIR", "/etc/systemd/system"))
-UNIT_NAMES = ("sentinel-hub.service", "sentinel-agent.service", "sentinel-update.service")
+UNIT_NAMES = ("sentinel-hub.service", "sentinel-agent.service", "sentinel-update.service",
+              "sentinel-cve-update.service", "sentinel-cve-update.timer")
 
 REPO = os.getenv("SENTINEL_UPDATE_REPO", "https://github.com/SWITCHER-X/sentinel.git")
 REF = os.getenv("SENTINEL_UPDATE_REF", "master")
@@ -327,6 +328,7 @@ def install_units() -> None:
         log(f"installed unit {dst}")
     if changed:
         run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", "--now", "sentinel-cve-update.timer"], check=False)
 
 
 def rollback_cutover() -> bool:
