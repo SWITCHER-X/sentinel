@@ -42,6 +42,11 @@ open.
 - **Enforcing:** KILL/BLOCK actions run; operator blocks are pushed to the agent.
   Switching to enforce asks for confirmation in the console.
 
+When an enforcing agent switches back to learning, it clears the kernel blocked
+map on the next directive poll (default 5 s) and keeps the userspace intent for
+the next enforce period. A restarted agent starts in learn and does not restore
+persisted blocks into the kernel until a verified enforce directive arrives.
+
 The mode is persisted in SQLite `meta.mode`; `SENTINEL_DEFAULT_MODE` only sets
 the default for a fresh database. The agent starts in learn until it receives a
 verified hub directive.

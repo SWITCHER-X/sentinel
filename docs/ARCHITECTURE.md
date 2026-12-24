@@ -100,6 +100,10 @@ unblocking the userspace-known subtree is complete and the map stays bounded.
   it). Learn mode forces `LOG` and never signals or blocks. Enforce mode applies
   the rule action. A `KILL` stops the offending process's lineage subtree and
   blocks that subtree; `QUARANTINE` currently uses the same block primitive.
+- **Mode transitions**: entering enforce pushes every persisted blocked lineage
+  into the kernel map; entering learn clears the kernel blocked map (userspace
+  intent is kept for the next enforce period). `SENTINEL_DRY_RUN=1` additionally
+  skips all kernel map writes (blocks, trusted paths, protected PID).
 - **Trust**: the hub sends the complete trusted-lineage set and each allowlist.
   Trusted lineages produce logs, not alerts or kills; trusted binaries are
   exempt from identity (non-cmdline) rules only.

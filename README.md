@@ -183,12 +183,15 @@ The hub binds `127.0.0.1:5000` by default. Uninstall with
 <summary><b>Rules, learn/enforce, allowlist</b></summary>
 
 Rules live in `config/rules.yaml` (69 built-in rules; 10 KILL, 59 ALERT). Each has
-`id`, `name`, `pattern`, optional `binary_pattern`, `action`, `severity`, `mitre`,
-`tags`, `flags`.
+`id`, `name`, `pattern` and/or `binary_pattern` (binary-only rules omit
+`pattern`), `action`, `severity`, `mitre`, `tags`, `flags`.
 
 - `KILL` rules stop the offending subtree; `ALERT` rules only record. `BLOCK` and
   `QUARANTINE` exist in the engine but the shipped pack uses only KILL/ALERT.
 - **Learn mode** downgrades every action to logging (tagged `learn-mode`).
+- Switching an enforcing agent back to learn clears the kernel block map
+  immediately on its next directive poll (5 s default); the persisted block
+  intent remains and is re-applied only when enforce is enabled again.
 - **Allowlist**: signed list distributed to agents; trusted binaries are exempt
   from identity (binary-name) rules only — command-line behaviour rules still
   apply (attackers abuse trusted tools too).
@@ -339,6 +342,7 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | `SENTINEL_EVENT_RETENTION_DAYS` | delete persisted events/audit older than N days (default 14) |
 | `SENTINEL_MAINTENANCE_INTERVAL` | seconds between prune/checkpoint runs (default 300) |
 | `SENTINEL_NODE_ID` | host label shown in the console (defaults to hostname) |
+| `SENTINEL_SYNC_INTERVAL` | agent poll interval for hub directives/mode changes, seconds (default 5) |
 | `SENTINEL_DRY_RUN` | agent logs what it would kill/block, never signals or touches maps |
 | `SENTINEL_PROTECTED_COMMS` | comma-separated comms never killed (PID 1, agent, parent always protected) |
 </details>

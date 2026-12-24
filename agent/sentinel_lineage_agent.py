@@ -157,6 +157,9 @@ def _recompute_trusted():
 def _insert_trusted_path(path: str) -> bool:
     if path in _applied_trusted_paths:
         return False
+    if DRY_RUN:
+        print(f"[dry-run] would trust binary path {path}")
+        return False
     try:
         loader.trust(path_key(path))
         _applied_trusted_paths.add(path)
@@ -168,6 +171,8 @@ def _insert_trusted_path(path: str) -> bool:
 
 def _remove_trusted_path(path: str) -> bool:
     _applied_trusted_paths.discard(path)
+    if DRY_RUN:
+        return False
     try:
         loader.untrust(path_key(path))
         return True
@@ -194,6 +199,9 @@ def _record_path_hash(path: str) -> str:
 
 def _sync_trusted_paths():
     """Reconcile the kernel trusted map with the current pinned-hash set."""
+    if DRY_RUN:
+        print("[dry-run] skipping kernel trusted-map synchronization")
+        return
     for path, (h, _m, _z) in list(_path_hashes.items()):
         if not h:
             continue
@@ -207,6 +215,9 @@ def _seed_self_trusted():
     """Add the running agent to the kernel's protected-pid map. The task_kill
     LSM hook then refuses signals from other processes (PID 1 may still stop
     the service), without making every process of a trusted binary unkillable."""
+    if DRY_RUN:
+        print(f"[dry-run] would protect agent pid {os.getpid()} in the kernel")
+        return
     try:
         loader.protect(os.getpid())
         print(f"[*] kernel protection: agent pid {os.getpid()} shielded by task_kill LSM")
@@ -222,8 +233,51 @@ def _apply_hash_allowlist(hashes: set):
     _sync_trusted_paths()
 
 
-SYNC_INTERVAL = int(os.getenv("SENTINEL_SYNC_INTERVAL", "30"))
+SYNC_INTERVAL = int(os.getenv("SENTINEL_SYNC_INTERVAL", "5"))
 _last_sync_time = 0.0
+
+
+def _apply_kernel_blocks():
+    """Push every persisted/known blocked lineage into the kernel map."""
+    if DRY_RUN:
+        print("[dry-run] skipping kernel blocked-lineage restoration")
+        return
+    for lid in sorted(blocked_lineages):
+        try:
+            loader.block(lid)
+        except Exception as e:
+            print(f"[-] Failed to apply blocked lineage {lid:#x}: {e}")
+
+
+def _clear_kernel_blocks():
+    """Remove every known block from the kernel map (learn mode = no enforcement)."""
+    if DRY_RUN:
+        print("[dry-run] skipping kernel blocked-lineage clear")
+        return
+    for lid in sorted(blocked_lineages):
+        try:
+            loader.unblock(lid)
+        except Exception as e:
+            print(f"[-] Failed to clear blocked lineage {lid:#x}: {e}")
+
+
+def _set_enforcement_mode(mode: str):
+    """Change mode and make the kernel blocked map match it immediately.
+
+    Learn mode must never enforce: existing kernel blocks are lifted (the
+    userspace intent is kept, so enforce re-applies it). Entering enforce
+    re-applies persisted blocks before normal directive commands run.
+    """
+    global ENFORCEMENT_MODE
+    if mode not in ("learn", "enforce") or mode == ENFORCEMENT_MODE:
+        return
+    ENFORCEMENT_MODE = mode
+    if mode == "learn":
+        _clear_kernel_blocks()
+        print("[*] enforcement mode → learn (kernel blocks cleared; intent kept)", flush=True)
+    else:
+        _apply_kernel_blocks()
+        print("[*] enforcement mode → enforce (persisted blocks applied)", flush=True)
 
 
 def apply_directive(payload: dict) -> bool:
@@ -251,9 +305,8 @@ def apply_directive(payload: dict) -> bool:
     _last_sync_time = server_time
 
     mode = body.get("mode")
-    if mode in ("learn", "enforce") and mode != ENFORCEMENT_MODE:
-        ENFORCEMENT_MODE = mode
-        print(f"[*] enforcement mode → {mode}", flush=True)
+    if mode in ("learn", "enforce"):
+        _set_enforcement_mode(mode)
 
     _apply_hash_allowlist({e["value"] for e in body.get("allowlist", [])
                            if e.get("tier") == "hash" and len(e.get("value", "")) == 64})
@@ -1494,9 +1547,10 @@ def main():
         print("[-] Failed to start kernel loader")
         sys.exit(1)
 
-    # Re-apply blocked lineages to the new kernel map
-    for lid in blocked_lineages:
-        loader.block(lid)
+    # Learn is the startup default: never restore kill-blocks into the kernel
+    # until a verified hub directive switches the agent to enforce.
+    print(f"[*] Enforcement mode: {ENFORCEMENT_MODE} "
+          f"({len(blocked_lineages)} persisted block(s) held until enforce)")
 
     # Trusted binaries: the map is keyed on the PATH hash, so a path can only be
     # pinned once its content matches a pinned SHA-256. Seed the agent's own
@@ -1518,7 +1572,8 @@ def main():
 
     print(f"[*] Project SENTINEL Engine active (Loaded {len(rules)} rules, {len(trusted_hashes)} trusted binaries)")
     print("[*] Monitoring: execve, connect, openat with lineage tracking")
-    print("[*] LSM hooks: task_kill (anti-tamper), file_open (sensitive files)")
+    print("[*] LSM hooks: bprm_check_security (blocked exec), task_kill (agent guard), "
+          "bpf/module/read-file alerts")
 
     # Main loop with a watchdog: if the loader dies the kernel programs detach and the agent
     # goes blind, so restart it a few times and then exit non-zero (systemd restarts the unit).
@@ -1534,8 +1589,8 @@ def main():
             time.sleep(2 ** restarts)
             loader.stop()
             if loader.start():
-                for lid in list(blocked_lineages):
-                    loader.block(lid)
+                if ENFORCEMENT_MODE == "enforce":
+                    _apply_kernel_blocks()
                 _applied_trusted_paths.clear()      # the new kernel map is empty
                 _seed_self_trusted()
                 _sync_trusted_paths()

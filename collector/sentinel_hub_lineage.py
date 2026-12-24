@@ -172,7 +172,9 @@ COLLECTOR_DIR = os.path.dirname(os.path.abspath(__file__))
 # ─── GeoIP (optional) ───
 try:
     import geoip2.database
-    GEOIP_READER = geoip2.database.Reader('/usr/share/GeoIP/GeoLite2-Country.mmdb')
+    GEOIP_DB_PATH = os.getenv("GEOIP_DB_PATH",
+                              "/usr/share/GeoIP/GeoLite2-Country.mmdb")
+    GEOIP_READER = geoip2.database.Reader(GEOIP_DB_PATH)
 except Exception:
     GEOIP_READER = None
 

@@ -148,10 +148,11 @@ class TestAgentActions(unittest.TestCase):
         self.killed = []
         self.unblocked = []
         self.blocked = []
+        self.protected = []
         A.loader = types.SimpleNamespace(
             block=lambda lid: self.blocked.append(lid),
             unblock=lambda lid: self.unblocked.append(lid),
-            protect=lambda pid: None,
+            protect=lambda pid: self.protected.append(pid),
             trust=lambda k: None, untrust=lambda k: None,
         )
         A._start_time = lambda pid: 42
@@ -217,6 +218,31 @@ class TestAgentActions(unittest.TestCase):
         A.unblock_lineage(0x1000)
         self.assertEqual(A.blocked_lineages, set())
         self.assertEqual(sorted(self.unblocked), [0x1000, 0x2000])
+
+    def test_mode_switch_applies_and_clears_kernel_blocks(self):
+        A.blocked_lineages.update({0x1111, 0x2222})
+        A.ENFORCEMENT_MODE = "learn"
+        A._set_enforcement_mode("enforce")
+        self.assertEqual(sorted(self.blocked), [0x1111, 0x2222])
+        A._set_enforcement_mode("learn")
+        self.assertEqual(sorted(self.unblocked), [0x1111, 0x2222])
+        # The userspace intent remains so enforce can re-apply it later.
+        self.assertEqual(A.blocked_lineages, {0x1111, 0x2222})
+
+    def test_dry_run_never_writes_kernel_maps(self):
+        was_dry = A.DRY_RUN
+        A.DRY_RUN = True
+        try:
+            A.blocked_lineages.add(0x3333)
+            A._apply_kernel_blocks()
+            A._clear_kernel_blocks()
+            A._seed_self_trusted()
+            A._sync_trusted_paths()
+            self.assertEqual(self.blocked, [])
+            self.assertEqual(self.unblocked, [])
+            self.assertEqual(self.protected, [])
+        finally:
+            A.DRY_RUN = was_dry
 
     def test_file_event_learn_mode_and_read_noise(self):
         A.ENFORCEMENT_MODE = "learn"

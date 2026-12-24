@@ -53,7 +53,11 @@ loses the plaintext password (the DB hash still works).
 
 - **Learn mode is the default** for a fresh database and until the hub sends a
   verified directive selecting enforce. In learn mode every action is downgraded
-  to logging.
+  to logging. Mode transitions reconcile the kernel blocked map: learn clears it
+  (persisted intent kept for a later enforce), enforce re-applies it. A restarted
+  agent starts in learn and never restores persisted kernel blocks until a
+  verified enforce directive arrives. `SENTINEL_DRY_RUN=1` skips all kernel map
+  writes as well as signals.
 - Blocked lineages are enforced at exec in the kernel; operator unblock lifts
   the userspace-known subtree and is always available. Block state persists.
 - Kernel `KILL` scope is the offending process's lineage **subtree**, not its
@@ -90,7 +94,7 @@ server {
 ```
 
 Behind a proxy, set `SENTINEL_TRUST_PROXY=1` and
-`SENTINEL_SESSION_COOKIE_SECURE=1`. Do **not** set `TRUST_PROXY` when the hub is
+`SENTINEL_SESSION_COOKIE_SECURE=1`. Do **not** set `SENTINEL_TRUST_PROXY` when the hub is
 directly exposed: a client could then spoof its address.
 
 ## Self-update trust
