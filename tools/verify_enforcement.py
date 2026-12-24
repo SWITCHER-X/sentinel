@@ -79,6 +79,21 @@ class Hub:
     def login(self, username: str, password: str) -> bool:
         status, body = self._request("POST", "/api/v1/login",
                                      {"username": username, "password": password})
+        if status == 200 and isinstance(body, dict) and body.get("totp_required"):
+            code = os.getenv("SENTINEL_TOTP", "").strip()
+            if not code:
+                try:
+                    import getpass
+                    if sys.stdin.isatty():
+                        code = getpass.getpass("SENTINEL two-factor code or recovery code: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    code = ""
+            if not code:
+                print("Two-factor authentication is required: set SENTINEL_TOTP "
+                      "to an authenticator code or a recovery code.", file=sys.stderr)
+                return False
+            status, body = self._request("POST", "/api/v1/login/totp",
+                                         {"mfa_token": body.get("mfa_token", ""), "code": code})
         if status == 200:
             self.csrf = (body or {}).get("csrf", "")
             return True

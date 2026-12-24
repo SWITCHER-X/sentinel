@@ -19,9 +19,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
+import struct
 import time
+import base64
+import urllib.parse
 from contextlib import closing
 
 # ─── Paths ───
@@ -67,12 +71,54 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT, action TEXT, detail TEXT
 );
 CREATE TABLE IF NOT EXISTS users (
-  username TEXT PRIMARY KEY, pw_hash TEXT NOT NULL, created_at REAL
+  username TEXT PRIMARY KEY, pw_hash TEXT NOT NULL, created_at REAL,
+  role TEXT NOT NULL DEFAULT 'admin',
+  disabled INTEGER NOT NULL DEFAULT 0,
+  totp_secret TEXT,
+  totp_enabled INTEGER NOT NULL DEFAULT 0,
+  totp_last_step INTEGER NOT NULL DEFAULT 0,
+  recovery_codes TEXT,
+  password_changed_at REAL,
+  last_login REAL,
+  updated_at REAL
 );
 CREATE TABLE IF NOT EXISTS revoked_sessions (
   jti TEXT PRIMARY KEY, exp REAL
 );
+CREATE TABLE IF NOT EXISTS sessions (
+  jti TEXT PRIMARY KEY, username TEXT, created_at REAL, exp REAL,
+  last_seen REAL, ip TEXT, user_agent TEXT, revoked INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
+CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(exp);
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY, created_at REAL, updated_at REAL,
+  lineage_id TEXT, host TEXT, severity TEXT, status TEXT DEFAULT 'open',
+  title TEXT, threat_count INTEGER DEFAULT 0, event_count INTEGER DEFAULT 0,
+  last_seq INTEGER, report_md TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_incidents_updated ON incidents(updated_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_lineage ON incidents(lineage_id);
 """
+
+_USER_MIGRATIONS = (
+    ("role", "TEXT NOT NULL DEFAULT 'admin'"),
+    ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("totp_secret", "TEXT"),
+    ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("totp_last_step", "INTEGER NOT NULL DEFAULT 0"),
+    ("recovery_codes", "TEXT"),
+    ("password_changed_at", "REAL"),
+    ("last_login", "REAL"),
+    ("updated_at", "REAL"),
+)
+
+
+def _migrate(conn) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    for name, ddl in _USER_MIGRATIONS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
 
 
 def db_path():
@@ -85,6 +131,7 @@ def db_init(path=None):
     os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
     conn = sqlite3.connect(p, timeout=10)
     conn.executescript(_SCHEMA)
+    _migrate(conn)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.commit()
@@ -148,6 +195,7 @@ def prune_auxiliary(retention_seconds: float) -> None:
     try:
         with closing(db()) as c:
             c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (time.time(),))
+            c.execute("DELETE FROM sessions WHERE exp < ?", (time.time(),))
             c.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))
             c.commit()
             c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -164,6 +212,9 @@ SCRYPT_P = 1
 SCRYPT_MAXMEM = 128 * 1024 * 1024
 MIN_PASSWORD_LEN = 12
 MAX_PASSWORD_LEN = 256
+VALID_ROLES = ("admin", "operator", "viewer")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+RECOVERY_CODE_COUNT = 10
 _LEGACY_N = 2 ** 14
 _dummy_hash = None
 
@@ -225,45 +276,88 @@ def _timing_dummy() -> str:
     return _dummy_hash
 
 
-def ensure_user(username: str, password: str, reset: bool = False):
-    if not username:
-        raise ValueError("username is required")
+def _validate_password(password: str) -> None:
     if len(password or "") < MIN_PASSWORD_LEN:
         raise ValueError(f"password must be at least {MIN_PASSWORD_LEN} characters")
     if len(password) > MAX_PASSWORD_LEN:
         raise ValueError(f"password must be at most {MAX_PASSWORD_LEN} characters")
+
+
+def _validate_username(username: str) -> None:
+    if not isinstance(username, str) or not USERNAME_RE.match(username):
+        raise ValueError("username must be 1-64 chars of letters, digits, _ . -")
+
+
+def _validate_role(role: str) -> None:
+    if role not in VALID_ROLES:
+        raise ValueError("role must be admin, operator or viewer")
+
+
+def _user_row(username: str):
     with closing(db()) as c:
-        if not reset and c.execute(
-                "SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+        return c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+
+
+def _user_dict(row, safe: bool = True) -> dict:
+    d = {
+        "username": row["username"],
+        "role": row["role"] or "admin",
+        "disabled": bool(row["disabled"]),
+        "totp_enabled": bool(row["totp_enabled"]),
+        "created_at": row["created_at"],
+        "last_login": row["last_login"],
+        "updated_at": row["updated_at"],
+    }
+    if not safe:
+        d["pw_hash"] = row["pw_hash"]
+        d["totp_secret"] = row["totp_secret"]
+        d["totp_last_step"] = row["totp_last_step"] or 0
+        d["recovery_codes"] = row["recovery_codes"]
+    return d
+
+
+def ensure_user(username: str, password: str, reset: bool = False, role: str = "admin"):
+    """Create the bootstrap user, or (with reset=True) reset its password.
+
+    Existing users keep their role and TOTP settings unless explicitly changed.
+    """
+    if not username:
+        raise ValueError("username is required")
+    _validate_username(username)
+    _validate_password(password or "")
+    _validate_role(role)
+    now = time.time()
+    with closing(db()) as c:
+        row = c.execute("SELECT username FROM users WHERE username=?", (username,)).fetchone()
+        if row is not None:
+            if reset:
+                _revoke_user_sessions_conn(c, username)
+                c.execute(
+                    "UPDATE users SET pw_hash=?, password_changed_at=?, updated_at=? "
+                    "WHERE username=?",
+                    (hash_password(password), now, now, username))
+                c.commit()
             return
-        if reset:
-            c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
-                      "ON CONFLICT(username) DO UPDATE SET pw_hash=excluded.pw_hash",
-                      (username, hash_password(password), time.time()))
-        else:
-            c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
-                      "ON CONFLICT(username) DO NOTHING",
-                      (username, hash_password(password), time.time()))
+        c.execute(
+            "INSERT INTO users(username,pw_hash,created_at,role,disabled,totp_enabled,"
+            "password_changed_at,updated_at) VALUES(?,?,?,?,0,0,NULL,?)",
+            (username, hash_password(password), now, role, now))
         c.commit()
 
 
-def check_user(username: str, password: str) -> bool:
-    """Constant-work lookup: unknown users still pay one scrypt verification.
-
-    A good login with an outdated hash is rehashed with current parameters.
-    """
+def authenticate(username: str, password: str):
+    """Verify a password; return the safe user dict on success (incl. disabled)."""
     if not isinstance(username, str) or not isinstance(password, str) \
             or len(username) > 128 or len(password) > MAX_PASSWORD_LEN:
         verify_password("", _timing_dummy())
-        return False
-    with closing(db()) as c:
-        row = c.execute("SELECT pw_hash FROM users WHERE username=?",
-                        (username,)).fetchone()
+        return None
+    row = _user_row(username)
     if row is None:
         verify_password(password or "", _timing_dummy())
-        return False
-    ok = verify_password(password or "", row["pw_hash"])
-    if ok and needs_rehash(row["pw_hash"]):
+        return None
+    if not verify_password(password or "", row["pw_hash"]):
+        return None
+    if needs_rehash(row["pw_hash"]):
         try:
             with closing(db()) as c:
                 c.execute("UPDATE users SET pw_hash=? WHERE username=?",
@@ -271,7 +365,280 @@ def check_user(username: str, password: str) -> bool:
                 c.commit()
         except sqlite3.Error:
             pass
-    return ok
+    return _user_dict(row)
+
+
+def check_user(username: str, password: str) -> bool:
+    """Constant-work lookup; disabled accounts do not pass."""
+    auth = authenticate(username, password)
+    return bool(auth and not auth["disabled"])
+
+
+def get_user(username: str):
+    row = _user_row(username)
+    return _user_dict(row) if row else None
+
+
+def record_login(username: str) -> None:
+    try:
+        with closing(db()) as c:
+            c.execute("UPDATE users SET last_login=?, updated_at=? WHERE username=?",
+                      (time.time(), time.time(), username))
+            c.commit()
+    except sqlite3.Error:
+        pass
+
+
+def list_users() -> list:
+    with closing(db()) as c:
+        rows = c.execute("SELECT * FROM users ORDER BY username").fetchall()
+    return [_user_dict(r) for r in rows]
+
+
+def _enabled_admins(c, excluding: str = None) -> int:
+    if excluding:
+        return c.execute(
+            "SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0 AND username<>?",
+            (excluding,)).fetchone()[0]
+    return c.execute(
+        "SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0").fetchone()[0]
+
+
+def _guard_last_admin(c, username: str) -> None:
+    row = c.execute("SELECT role,disabled FROM users WHERE username=?", (username,)).fetchone()
+    if row and row["role"] == "admin" and not row["disabled"]:
+        if _enabled_admins(c, excluding=username) == 0:
+            raise ValueError("cannot remove the last enabled admin")
+
+
+def create_user(username: str, password: str, role: str = "viewer",
+                actor: str = "admin") -> dict:
+    _validate_username(username)
+    _validate_password(password or "")
+    _validate_role(role)
+    now = time.time()
+    try:
+        with closing(db()) as c:
+            c.execute(
+                "INSERT INTO users(username,pw_hash,created_at,role,disabled,totp_enabled,"
+                "password_changed_at,updated_at) VALUES(?,?,?,?,0,0,NULL,?)",
+                (username, hash_password(password), now, role, now))
+            c.commit()
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("user already exists") from exc
+    audit(actor, "user.create", f"{username} role={role}")
+    return get_user(username)
+
+
+def set_role(username: str, role: str, actor: str = "admin") -> None:
+    _validate_role(role)
+    with closing(db()) as c:
+        row = c.execute("SELECT role FROM users WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise ValueError("user not found")
+        if role != "admin":
+            _guard_last_admin(c, username)
+        c.execute("UPDATE users SET role=?, updated_at=? WHERE username=?",
+                  (role, time.time(), username))
+        c.commit()
+    audit(actor, "user.role", f"{username} -> {role}")
+
+
+def set_disabled(username: str, disabled: bool, actor: str = "admin") -> None:
+    with closing(db()) as c:
+        row = c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise ValueError("user not found")
+        if disabled:
+            _guard_last_admin(c, username)
+        c.execute("UPDATE users SET disabled=?, updated_at=? WHERE username=?",
+                  (1 if disabled else 0, time.time(), username))
+        if disabled:
+            _revoke_user_sessions_conn(c, username)
+        c.commit()
+    audit(actor, "user.disable" if disabled else "user.enable", username)
+
+
+def delete_user(username: str, actor: str = "admin") -> None:
+    with closing(db()) as c:
+        row = c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise ValueError("user not found")
+        _guard_last_admin(c, username)
+        _revoke_user_sessions_conn(c, username)
+        c.execute("DELETE FROM users WHERE username=?", (username,))
+        c.commit()
+    audit(actor, "user.delete", username)
+
+
+def set_password(username: str, password: str, actor: str = "admin",
+                 revoke_sessions: bool = True) -> None:
+    _validate_password(password or "")
+    now = time.time()
+    with closing(db()) as c:
+        row = c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise ValueError("user not found")
+        c.execute(
+            "UPDATE users SET pw_hash=?, password_changed_at=?, updated_at=? "
+            "WHERE username=?",
+            (hash_password(password), now, now, username))
+        if revoke_sessions:
+            _revoke_user_sessions_conn(c, username)
+        c.commit()
+    audit(actor, "user.password", username)
+
+
+# ─── TOTP (RFC 6238, stdlib) + one-time recovery codes ───
+def _totp_b32decode(secret: str) -> bytes:
+    secret = (secret or "").upper().replace(" ", "")
+    return base64.b32decode(secret + "=" * ((8 - len(secret) % 8) % 8))
+
+
+def _totp_code(secret: str, step: int) -> str:
+    digest = hmac.new(_totp_b32decode(secret), struct.pack(">Q", step),
+                      hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1000000
+    return f"{value:06d}"
+
+
+def verify_totp_code(secret: str, code: str, last_step: int = 0, now: float = None):
+    code = str(code or "").strip().replace(" ", "")
+    if not secret or len(code) != 6 or not code.isdigit():
+        return None
+    step = int((time.time() if now is None else now) // 30)
+    for candidate in (step - 1, step, step + 1):
+        if hmac.compare_digest(_totp_code(secret, candidate), code):
+            if candidate <= int(last_step or 0):
+                return None   # replay of an already-used window
+            return candidate
+    return None
+
+
+def totp_setup(username: str, issuer: str = "SENTINEL") -> dict:
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    with closing(db()) as c:
+        row = c.execute("SELECT totp_enabled FROM users WHERE username=?",
+                        (username,)).fetchone()
+        if row is None:
+            raise ValueError("user not found")
+        if row["totp_enabled"]:
+            raise ValueError("two-factor is already enabled; disable it first")
+        c.execute(
+            "UPDATE users SET totp_secret=?, totp_enabled=0, totp_last_step=0, "
+            "recovery_codes=NULL, updated_at=? WHERE username=?",
+            (secret, time.time(), username))
+        c.commit()
+    label = urllib.parse.quote(f"{issuer}:{username}")
+    issuer_q = urllib.parse.quote(issuer)
+    uri = (f"otpauth://totp/{label}?secret={secret}&issuer={issuer_q}"
+           "&algorithm=SHA1&digits=6&period=30")
+    return {"secret": secret, "otpauth_uri": uri, "issuer": issuer}
+
+
+def _normalize_recovery(code: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(code or "")).upper()
+
+
+def _recovery_hash(code: str) -> str:
+    return hashlib.sha256(_normalize_recovery(code).encode()).hexdigest()
+
+
+def _new_recovery_codes() -> tuple:
+    clear, hashed = [], []
+    for _ in range(RECOVERY_CODE_COUNT):
+        raw = secrets.token_hex(5).upper()
+        clear.append(f"{raw[:5]}-{raw[5:]}")
+        hashed.append(_recovery_hash(raw))
+    return clear, hashed
+
+
+def totp_enable(username: str, code: str) -> list:
+    row = _user_row(username)
+    if row is None:
+        raise ValueError("user not found")
+    if row["totp_enabled"]:
+        raise ValueError("two-factor is already enabled")
+    if not row["totp_secret"]:
+        raise ValueError("run TOTP setup first")
+    step = verify_totp_code(row["totp_secret"], code, 0)
+    if step is None:
+        raise ValueError("invalid authenticator code")
+    clear, hashed = _new_recovery_codes()
+    with closing(db()) as c:
+        c.execute(
+            "UPDATE users SET totp_enabled=1, totp_last_step=?, recovery_codes=?, "
+            "updated_at=? WHERE username=?",
+            (step, json.dumps(hashed), time.time(), username))
+        c.commit()
+    audit(username, "totp.enable", username)
+    return clear
+
+
+def totp_disable(username: str, actor: str = "admin") -> None:
+    with closing(db()) as c:
+        c.execute(
+            "UPDATE users SET totp_enabled=0, totp_secret=NULL, totp_last_step=0, "
+            "recovery_codes=NULL, updated_at=? WHERE username=?",
+            (time.time(), username))
+        c.commit()
+    audit(actor, "totp.disable", username)
+
+
+def verify_second_factor(username: str, code: str) -> bool:
+    row = _user_row(username)
+    if row is None or not row["totp_enabled"] or not row["totp_secret"]:
+        return False
+    raw = str(code or "").strip()
+    if len(raw.replace(" ", "")) == 6 and raw.replace(" ", "").isdigit():
+        step = verify_totp_code(row["totp_secret"], raw, row["totp_last_step"] or 0)
+        if step is None:
+            return False
+        with closing(db()) as c:
+            c.execute("UPDATE users SET totp_last_step=?, updated_at=? WHERE username=?",
+                      (step, time.time(), username))
+            c.commit()
+        return True
+    # one-time recovery code
+    hashed = _recovery_hash(raw)
+    try:
+        stored = json.loads(row["recovery_codes"] or "[]")
+    except ValueError:
+        stored = []
+    for i, entry in enumerate(stored):
+        if hmac.compare_digest(entry, hashed):
+            stored.pop(i)
+            with closing(db()) as c:
+                c.execute("UPDATE users SET recovery_codes=?, updated_at=? WHERE username=?",
+                          (json.dumps(stored), time.time(), username))
+                c.commit()
+            audit(username, "totp.recovery_used", username)
+            return True
+    return False
+
+
+def mfa_challenge(username: str, ttl: int = 300) -> str:
+    body = f"mfa1.{int(time.time()) + ttl}.{secrets.token_hex(8)}.{_b64(username.encode())}"
+    return f"{body}.{_sign(body)}"
+
+
+def mfa_verify(token: str):
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 5 or parts[0] != "mfa1":
+        return None
+    body = ".".join(parts[:4])
+    if not hmac.compare_digest(_sign(body), parts[4]):
+        return None
+    try:
+        exp = int(parts[1])
+        if time.time() >= exp:
+            return None
+        return _unb64(parts[3]).decode() or None
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 # ─── Sessions (HMAC-signed, stateless) ───
@@ -328,10 +695,23 @@ def _is_revoked(jti: str) -> bool:
 
 
 def session_claims(token: str):
-    """Return {'sub','iat','exp','idle','jti'} for a valid token, else None."""
+    """Return claims + role/2FA state for a valid, live session, else None."""
     claims = _claims_unrevoked(token)
-    if claims and claims.get("jti") and _is_revoked(claims["jti"]):
+    if not claims:
         return None
+    if claims.get("jti") and _is_revoked(claims["jti"]):
+        return None
+    try:
+        row = _user_row(claims.get("sub") or "")
+    except sqlite3.Error:
+        return None
+    if row is None or row["disabled"]:
+        return None
+    changed = row["password_changed_at"]
+    if changed and claims["iat"] < int(changed):
+        return None
+    claims["role"] = row["role"] or "admin"
+    claims["totp_enabled"] = bool(row["totp_enabled"])
     return claims
 
 
@@ -384,6 +764,7 @@ def revoke_session(token: str) -> bool:
         with closing(db()) as c:
             c.execute("INSERT OR REPLACE INTO revoked_sessions(jti, exp) VALUES(?,?)",
                       (claims["jti"], claims["exp"]))
+            c.execute("UPDATE sessions SET revoked=1 WHERE jti=?", (claims["jti"],))
             c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (time.time(),))
             c.commit()
         return True
@@ -402,8 +783,92 @@ def session_refresh(token: str):
     remaining = int(claims["exp"] - time.time())
     if remaining <= 0:
         return None
+    session_touch(claims.get("jti"))
     return session_create(claims.get("sub") or "admin", ttl=remaining,
                           jti=claims.get("jti"))
+
+
+def session_register(jti: str, username: str, exp: float, ip: str = "",
+                     user_agent: str = "") -> None:
+    now = time.time()
+    with closing(db()) as c:
+        c.execute(
+            "INSERT INTO sessions(jti,username,created_at,exp,last_seen,ip,user_agent,revoked) "
+            "VALUES(?,?,?,?,?,?,?,0) "
+            "ON CONFLICT(jti) DO UPDATE SET last_seen=excluded.last_seen, exp=excluded.exp, "
+            "ip=excluded.ip, user_agent=excluded.user_agent",
+            (jti, username, now, exp, now, ip[:64], (user_agent or "")[:256]))
+        c.commit()
+
+
+def session_touch(jti: str = None) -> None:
+    if not jti:
+        return
+    try:
+        with closing(db()) as c:
+            c.execute("UPDATE sessions SET last_seen=? WHERE jti=?", (time.time(), jti))
+            c.commit()
+    except sqlite3.Error:
+        pass
+
+
+def _revoke_user_sessions_conn(c, username: str, except_jti: str = None) -> int:
+    now = time.time()
+    rows = c.execute(
+        "SELECT jti, exp FROM sessions WHERE username=? AND revoked=0 AND exp>?",
+        (username, now)).fetchall()
+    count = 0
+    for r in rows:
+        if except_jti and r["jti"] == except_jti:
+            continue
+        c.execute("INSERT OR REPLACE INTO revoked_sessions(jti, exp) VALUES(?,?)",
+                  (r["jti"], r["exp"]))
+        c.execute("UPDATE sessions SET revoked=1 WHERE jti=?", (r["jti"],))
+        count += 1
+    return count
+
+
+def revoke_user_sessions(username: str, actor: str = "admin",
+                         except_jti: str = None) -> int:
+    with closing(db()) as c:
+        count = _revoke_user_sessions_conn(c, username, except_jti=except_jti)
+        c.commit()
+    audit(actor, "sessions.revoke_user", f"{username} count={count}")
+    return count
+
+
+def revoke_session_by_jti(jti: str, actor: str = "admin") -> bool:
+    if not jti:
+        return False
+    with closing(db()) as c:
+        row = c.execute("SELECT exp FROM sessions WHERE jti=?", (jti,)).fetchone()
+        exp = row["exp"] if row else time.time() + SESSION_TTL
+        if _is_revoked(jti):
+            return False
+        c.execute("INSERT OR REPLACE INTO revoked_sessions(jti, exp) VALUES(?,?)",
+                  (jti, exp))
+        c.execute("UPDATE sessions SET revoked=1 WHERE jti=?", (jti,))
+        c.commit()
+    audit(actor, "session.revoke", jti)
+    return True
+
+
+def list_sessions(username: str = None) -> list:
+    now = time.time()
+    with closing(db()) as c:
+        if username:
+            rows = c.execute(
+                "SELECT jti,username,created_at,exp,last_seen,ip,user_agent FROM sessions "
+                "WHERE username=? AND exp>? AND revoked=0 AND jti NOT IN "
+                "(SELECT jti FROM revoked_sessions) ORDER BY last_seen DESC",
+                (username, now)).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT jti,username,created_at,exp,last_seen,ip,user_agent FROM sessions "
+                "WHERE exp>? AND revoked=0 AND jti NOT IN "
+                "(SELECT jti FROM revoked_sessions) ORDER BY last_seen DESC",
+                (now,)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def csrf_for(token: str) -> str:

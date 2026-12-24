@@ -44,12 +44,13 @@ body {
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 input { caret-color: var(--accent); }
 .card {
-  width: 100%; max-width: 360px; padding: 28px;
+  width: 100%; max-width: 380px; padding: 28px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md);
 }
-.brand { display: flex; align-items: baseline; gap: 8px; margin-bottom: 26px; }
+.brand { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
 .brand strong { font-size: 0.9375rem; font-weight: 650; letter-spacing: 0.02em; }
 .brand span { color: var(--ink-faint); font-size: 0.75rem; }
+.subtitle { color: var(--ink-muted); font-size: 0.75rem; margin-bottom: 22px; }
 label {
   display: block; margin: 14px 0 6px;
   color: var(--ink-muted); font-size: 0.75rem;
@@ -63,58 +64,177 @@ input {
 }
 input:hover { border-color: var(--line-strong); }
 input:focus { outline: none; border-color: var(--accent); }
-button {
+.pw-wrap { position: relative; }
+.pw-wrap input { padding-right: 62px; }
+.pw-toggle {
+  position: absolute; right: 3px; top: 3px; height: 30px; width: auto;
+  margin: 0; padding: 0 8px; background: transparent; color: var(--ink-muted);
+  border: 0; border-radius: var(--r-sm); font: inherit; font-size: 0.6875rem;
+  cursor: pointer;
+}
+.pw-toggle:hover, .pw-toggle:focus-visible { color: var(--ink); background: var(--raised, #1c1f22); }
+button[type="submit"] {
   width: 100%; height: 38px; margin-top: 20px;
   background: var(--ink); color: var(--ground);
   border: 0; border-radius: var(--r-sm);
   font: inherit; font-weight: 600; font-size: 0.8125rem; cursor: pointer;
   transition: opacity var(--dur) var(--ease);
 }
-button:hover { opacity: 0.92; }
-button:disabled { opacity: 0.55; cursor: progress; }
+button[type="submit"]:hover { opacity: 0.92; }
+button[type="submit"]:disabled { opacity: 0.55; cursor: progress; }
+.link-btn {
+  width: auto; margin: 14px auto 0; padding: 4px 8px; display: block;
+  background: transparent; color: var(--accent); border: 0;
+  font: inherit; font-size: 0.75rem; cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
 .err { min-height: 18px; margin-top: 12px; color: var(--crit); font-size: 0.75rem; }
 .hint { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--ink-faint); font-size: 0.75rem; line-height: 1.5; }
-.hint code { font-family: var(--font-mono); color: var(--ink-muted); }
+.hint kbd { font-family: var(--font-mono); font-size: 0.6875rem; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+.hidden { display: none !important; }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="brand"><strong>SENTINEL</strong><span>lineage EDR</span></div>
-  <form id="f">
-    <label for="u">Username</label>
-    <input id="u" name="username" autocomplete="username" autofocus spellcheck="false" required aria-describedby="e">
-    <label for="p">Password</label>
-    <input id="p" name="password" type="password" autocomplete="current-password" required aria-describedby="e">
-    <button type="submit" id="submit">Sign in</button>
+  <p class="subtitle" id="subtitle">Sign in to your local SENTINEL account.</p>
+  <form id="f" novalidate>
+    <div id="step1">
+      <label for="u">Username</label>
+      <input id="u" name="username" autocomplete="username" autofocus spellcheck="false"
+             autocapitalize="none" required aria-describedby="e">
+      <label for="p">Password</label>
+      <div class="pw-wrap">
+        <input id="p" name="password" type="password" autocomplete="current-password"
+               required aria-describedby="e">
+        <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Show password" aria-pressed="false">Show</button>
+      </div>
+      <button type="submit" id="submit">Continue</button>
+    </div>
+    <div id="step2" class="hidden">
+      <label for="code">Authenticator code</label>
+      <input id="code" name="code" inputmode="text" autocomplete="one-time-code"
+             spellcheck="false" autocapitalize="characters" placeholder="123456 or recovery code"
+             required aria-describedby="e" maxlength="32">
+      <button type="submit" id="verify">Verify &amp; sign in</button>
+      <button type="button" class="link-btn" id="back">Use a different account</button>
+    </div>
     <div class="err" id="e" role="alert" aria-live="polite"></div>
   </form>
-  <div class="hint">Credentials are set at install time in <code>/etc/sentinel/sentinel.env</code>.</div>
+  <div class="hint" id="hint">Your account is managed by a SENTINEL administrator. Two-factor authentication
+    (authenticator code or one-time recovery code) is supported. Lost access? Ask an admin to reset your password or 2FA.</div>
 </div>
 <script>
-document.getElementById('f').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const e = document.getElementById('e');
-  const btn = document.getElementById('submit');
-  e.textContent = '';
-  btn.disabled = true;
-  try {
-    const r = await fetch('/api/v1/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: document.getElementById('u').value,
-        password: document.getElementById('p').value
-      })
-    });
-    if (r.ok) { location.href = '/'; return; }
-    const j = await r.json().catch(() => ({}));
-    e.textContent = j.error || ('Sign-in failed (' + r.status + '). Try again.');
-  } catch (err) {
-    e.textContent = 'Cannot reach the hub. Check that sentinel-hub is running.';
-  } finally {
-    btn.disabled = false;
+(function () {
+  var form = document.getElementById('f');
+  var err = document.getElementById('e');
+  var step1 = document.getElementById('step1');
+  var step2 = document.getElementById('step2');
+  var submit = document.getElementById('submit');
+  var verify = document.getElementById('verify');
+  var codeInput = document.getElementById('code');
+  var pw = document.getElementById('p');
+  var pwToggle = document.getElementById('pw-toggle');
+  var mfaToken = '';
+  var busy = false;
+
+  pwToggle.addEventListener('click', function () {
+    var show = pw.type === 'password';
+    pw.type = show ? 'text' : 'password';
+    pwToggle.textContent = show ? 'Hide' : 'Show';
+    pwToggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    pwToggle.setAttribute('aria-pressed', show ? 'true' : 'false');
+    pw.focus();
+  });
+
+  function setBusy(b) {
+    busy = b;
+    submit.disabled = b;
+    verify.disabled = b;
   }
-});
+  function showError(msg) { err.textContent = msg || ''; }
+  function toStep1() {
+    mfaToken = '';
+    step2.classList.add('hidden');
+    step1.classList.remove('hidden');
+    document.getElementById('subtitle').textContent = 'Sign in to your local SENTINEL account.';
+    showError('');
+    document.getElementById('p').focus();
+  }
+  function toStep2() {
+    step1.classList.add('hidden');
+    step2.classList.remove('hidden');
+    document.getElementById('subtitle').textContent =
+      'Two-factor authentication is required for this account.';
+    showError('');
+    codeInput.value = '';
+    codeInput.focus();
+  }
+
+  async function parse(r) {
+    try { return await r.json(); } catch (e) { return {}; }
+  }
+  function messageFor(j, r) {
+    if (r.status === 429) {
+      var wait = j.retry_after ? ' Try again in ' + j.retry_after + 's.' : '';
+      return 'Too many attempts.' + wait;
+    }
+    if (r.status === 403 && j.error === 'account disabled') return 'This account is disabled. Contact an administrator.';
+    if (r.status === 401 && j.error) return j.error.charAt(0).toUpperCase() + j.error.slice(1) + '.';
+    return j.error || ('Sign-in failed (' + r.status + '). Try again.');
+  }
+
+  form.addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (busy) return;
+    showError('');
+    setBusy(true);
+    try {
+      if (!mfaToken) {
+        var username = document.getElementById('u').value.trim();
+        var password = pw.value;
+        if (!username || !password) { showError('Enter your username and password.'); return; }
+        var r = await fetch('/api/v1/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: username, password: password })
+        });
+        var j = await parse(r);
+        if (r.ok && j.totp_required && j.mfa_token) {
+          mfaToken = j.mfa_token;
+          pw.value = '';
+          toStep2();
+          return;
+        }
+        if (r.ok && j.ok) { location.href = '/'; return; }
+        showError(messageFor(j, r));
+      } else {
+        var code = codeInput.value.trim();
+        if (!code) { showError('Enter the 6-digit authenticator code or a recovery code.'); return; }
+        var r2 = await fetch('/api/v1/login/totp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mfa_token: mfaToken, code: code })
+        });
+        var j2 = await parse(r2);
+        if (r2.ok && j2.ok) { location.href = '/'; return; }
+        if (r2.status === 401 && /challenge expired/i.test(j2.error || '')) {
+          toStep1();
+          showError('That code expired. Enter your username and password again.');
+          return;
+        }
+        showError(messageFor(j2, r2));
+      }
+    } catch (e) {
+      showError('Cannot reach the hub. Check that sentinel-hub is running.');
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  document.getElementById('back').addEventListener('click', toStep1);
+  document.getElementById('u').addEventListener('input', function () { showError(''); });
+})();
 </script>
 </body>
 </html>

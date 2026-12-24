@@ -167,6 +167,38 @@ Use `SENTINEL_CVE_FEED_URL` for a mirror, `SENTINEL_CVE_UPDATE_HOURS` to change
 the freshness window. These definitions are advisory: they do not change or
 enforce detection rules.
 
+## Accounts, 2FA and session recovery
+
+- Create/disable users, change roles, reset passwords or reset another user’s
+  2FA from **Admin** in the dashboard (or the `/api/v1/users` API). The last
+  enabled admin is protected from removal.
+- If the only admin is locked out or lost their authenticator, run on the hub
+  host:
+
+```bash
+sudo /opt/sentinel/.venv/bin/python /opt/sentinel/tools/admin_recovery.py --list
+sudo /opt/sentinel/.venv/bin/python /opt/sentinel/tools/admin_recovery.py --user admin --reset-2fa
+sudo /opt/sentinel/.venv/bin/python /opt/sentinel/tools/admin_recovery.py --user admin --reset-password
+```
+
+  `--reset-password` revokes that user’s sessions; `--reset-2fa` clears TOTP and
+  recovery codes so a fresh setup can be enrolled. For the bootstrap admin,
+  `sudo ./install.sh --reset-credentials` also resets the env password.
+- Users can change their own password, enroll/disable TOTP and revoke other
+  sessions from **Account**. TOTP setup shows the secret/URI and one-time
+  recovery codes once; store them offline.
+
+## Incident reports
+
+- HIGH/CRITICAL detections and kill/block actions automatically create/update
+  one incident per lineage within `SENTINEL_INCIDENT_WINDOW_HOURS` (24h).
+- Reports are listed under **Reports** in the footer, viewable/downloadable as
+  Markdown, and stored in `/var/lib/sentinel/reports/`.
+- Retention: `SENTINEL_INCIDENT_RETENTION_DAYS` (default 90). `operator` and
+  `admin` can generate/regenerate reports and change status; viewers can read.
+- Each report is a snapshot; use **Regenerate** in the report view to rebuild
+  from the current telemetry window after new evidence arrives.
+
 ## Scaling
 
 Single-node is the default (in-memory + SQLite). Set `SENTINEL_REDIS_URL` to

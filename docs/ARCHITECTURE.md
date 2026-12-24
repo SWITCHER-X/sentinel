@@ -165,11 +165,25 @@ by default; `SENTINEL_REDIS_URL` enables shared state and `SENTINEL_WORKERS > 1`
   `sentinel-cve-update.timer` runs `tools/update_cve_definitions.py --if-due`
   every 12 hours; a manual refresh is available from the API/CLI. The data is
   advisory metadata only and never mutates detection rules.
+- **Accounts & RBAC** (`collector/sentinel_auth.py`): users have a role
+  (`admin`/`operator`/`viewer`), disabled flag, TOTP secret/last-used step, and
+  hashed one-time recovery codes. Passwords are scrypt; sessions are
+  HMAC-signed and tracked in the `sessions` table so admins can list/revoke
+  them. Every `/api/v1/` mutating session request requires a CSRF token;
+  `_role_allowed()` enforces the role matrix server-side. Password changes and
+  disable/delete revoke sessions; roles are re-read from SQLite each request.
+- **Incident reports** (`collector/sentinel_incidents.py`): HIGH/CRITICAL
+  detections and kill/block actions create/update one incident per lineage
+  (24h window). Reports are deterministic Markdown snapshots (timeline, MITRE,
+  indicators, process tree, recommended actions) stored in SQLite and under
+  `/var/lib/sentinel/reports/`; generated from events on ingest and available
+  through `/api/v1/incidents`.
 
 ## API summary
 
 `/health` (public minimal; authenticated detail), `/metrics` (session/key),
-`/api/v1/login`, `/logout`, `/csrf`, `/stats` (open read-only), `/telemetry`
+`/api/v1/login`, `/login/totp`, `/logout`, `/csrf`, `/me`, `/me/sessions`,
+`/me/password`, `/me/totp/*`, `/users*`, `/sessions*`, `/incidents*`, `/stats` (open read-only), `/telemetry`
 (GET session/key, POST agent key), `/lineage`, `/lineage/<id>` +
 `/block|/unblock|/trust|/untrust`, `/mode`, `/rules`, `/geo`, `/allowlist`,
 `/diagnostics`, `/agent/commands`, `/agent/ack`, `/cve`, `/cve/update`,

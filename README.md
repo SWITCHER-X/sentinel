@@ -254,6 +254,50 @@ from an external feed, because that would create false positives. Configure with
 `SENTINEL_CVE_FEED_URL`, `SENTINEL_CVE_DEFINITIONS`, `SENTINEL_CVE_UPDATE_HOURS`
 and `SENTINEL_CVE_TIMEOUT`.
 
+## Accounts, roles and two-factor login
+
+Authentication is local to the hub and managed from the dashboard:
+
+- **Roles**: `admin` (everything), `operator` (triage, block/trust, incident
+  reports), `viewer` (read-only). The last enabled admin cannot be removed.
+- **Sign-in**: username + password (scrypt), then a second step when TOTP 2FA is
+  enabled. Both authenticator codes and one-time recovery codes are accepted.
+  The login page keeps the password step separate and supports show/hide.
+- **Admin control**: the **Admin** button (or `Ctrl+K` → “Manage users & roles”)
+  lets an admin create/disable/delete users, change roles, reset passwords and
+  2FA, and list/revoke active sessions across accounts.
+- **Self service**: every signed-in user can change their password, set up or
+  disable 2FA, view recovery codes once, and revoke their own other sessions.
+- **Recovery**: an admin can reset another user’s password or 2FA. If the only
+  admin is locked out, run `sudo ./install.sh --reset-credentials` (resets the
+  env password and revokes sessions) or
+  `sudo python3 /opt/sentinel/tools/admin_recovery.py --user admin --reset-2fa`
+  (also supports `--reset-password`, `--set-role`, `--disable/--enable`).
+
+CLI tools that log in as an admin (`sentinelctl`, `verify_enforcement.py`) use
+`SENTINEL_TOTP` (a 6-digit code or a recovery code) when 2FA is enabled; if
+unset they prompt on an interactive terminal.
+
+Account changes are written to the audit log; password changes revoke all
+existing sessions. Roles and disabled flags are checked on every request, so
+changes take effect immediately.
+
+## Automated incident reports
+
+HIGH/CRITICAL detections and kill/block actions automatically create or update
+one incident per lineage (24h window by default). Each report is a Markdown
+snapshot with the timeline, MITRE techniques, indicators, process tree and
+recommended actions. Reports are stored in `/var/lib/sentinel/reports/` and are
+available from the **Reports** footer button:
+
+- list, view, download or regenerate reports;
+- mark an incident `open` / `acknowledged` / `closed`;
+- generate a manual report for any lineage (`operator` or `admin`).
+
+Reports are regenerated from current telemetry when you press **Regenerate**;
+automatic updates are throttled per incident by the ingest path. Retention is
+90 days by default (`SENTINEL_INCIDENT_RETENTION_DAYS`).
+
 ## Troubleshooting
 
 <details>
@@ -315,10 +359,18 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 - Agent authenticates with `X-Sentinel-Key` (constant-time compare); the key
   alone cannot change policy.
 - Browser sessions are HMAC-signed (absolute + idle expiry, sliding refresh that
-  preserves the absolute cap), revoked server-side on logout; admin writes need a
-  CSRF token that stays valid across a sliding refresh.
+  preserves the absolute cap), tracked server-side, revoked on logout, password
+  change, disable/delete or admin action; all writes need a CSRF token that stays
+  valid across a sliding refresh.
+- RBAC is enforced server-side on every request: viewer (read-only), operator
+  (triage/block/incidents) and admin (users, policy, updates). Admin roles are
+  re-read from the database, so role changes take effect immediately.
 - Passwords: scrypt (N=2^15, r=8, p=1) with parameters stored per hash and an
   upgrade path for legacy hashes.
+- Two-factor authentication: RFC 6238 TOTP (SHA1, 30s) with replay protection via
+  a persisted last-used step, plus one-time hashed recovery codes. The password
+  step issues a short-lived signed MFA challenge; no session exists until the
+  second factor succeeds.
 - Login: exponential lockout per IP and username, constant-cost unknown-user path.
 - TLS: the hub speaks HTTP and binds localhost by default. Put it behind a
   reverse proxy with TLS before exposing it to a network; see
@@ -369,6 +421,9 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | `SENTINEL_LINEAGE_RETENTION_HOURS` | drop idle in-memory trees after N hours (default 24) |
 | `SENTINEL_LINEAGE_MEMORY_MAX` | max in-memory lineage trees (default 5000) |
 | `SENTINEL_EVENT_RETENTION_DAYS` | delete persisted events/audit older than N days (default 14) |
+| `SENTINEL_INCIDENT_WINDOW_HOURS` | group detections into one incident per lineage within N hours (default 24) |
+| `SENTINEL_INCIDENT_RETENTION_DAYS` | delete incident reports older than N days (default 90) |
+| `SENTINEL_REPORTS_DIR` | incident Markdown directory (default `/var/lib/sentinel/reports`) |
 | `SENTINEL_MAINTENANCE_INTERVAL` | seconds between prune/checkpoint runs (default 300) |
 | `SENTINEL_NODE_ID` | host label shown in the console (defaults to hostname) |
 | `SENTINEL_SYNC_INTERVAL` | agent poll interval for hub directives/mode changes, seconds (default 5) |
@@ -387,8 +442,16 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/login` | session cookie + CSRF |
+| POST | `/api/v1/login` | password step; session cookie + CSRF, or a short-lived MFA challenge |
+| POST | `/api/v1/login/totp` | verify TOTP or recovery code and complete login |
 | POST | `/api/v1/logout` | revoke session |
+| GET | `/api/v1/me` | signed-in user + session identity |
+| GET/POST | `/api/v1/me/sessions` `/api/v1/me/sessions/<jti>/revoke` | list/revoke own sessions |
+| POST | `/api/v1/me/password` | change own password (revokes other sessions) |
+| POST | `/api/v1/me/totp/setup` `/enable` `/disable` | set up / enable / disable 2FA |
+| GET/POST | `/api/v1/users` `/api/v1/users/<username>/…` | admin user, role, password, 2FA and session control |
+| GET/POST | `/api/v1/sessions` `/api/v1/sessions/<jti>/revoke` | admin active-session view |
+| GET/POST | `/api/v1/incidents` `/api/v1/incidents/<id>` `/status` `/regenerate` `/download` | automated incident reports |
 | GET | `/api/v1/stats` | aggregate counters (open read-only monitoring) |
 | GET | `/api/v1/lineage` | lineage trees |
 | GET | `/api/v1/telemetry` | recent events |

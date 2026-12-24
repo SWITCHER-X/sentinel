@@ -35,7 +35,12 @@ class SentinelDashboard {
       detailLineageId: null,
       searchQuery: '',
       csrf: '',
-      mode: 'learn'
+      mode: 'learn',
+      user: null,
+      adminOpen: false,
+      adminTab: 'account',
+      reportsOpen: false,
+      openIncidents: 0
     };
 
     this.API_BASE = '/api/v1';
@@ -96,13 +101,19 @@ class SentinelDashboard {
       },
       lineage: (id) => {
         if (id == null) return '—';
-        if (typeof id === 'string' && id.startsWith('0x')) return id.toUpperCase();
-        return '0x' + BigInt(id).toString(16).toUpperCase().padStart(16, '0');
+        if (typeof id === 'string' && !/^0x[0-9a-f]+$/i.test(id)) return id;
+        try {
+          if (typeof id === 'string' && id.startsWith('0x')) return id.toUpperCase();
+          return '0x' + BigInt(id).toString(16).toUpperCase().padStart(16, '0');
+        } catch (e) { return String(id); }
       },
       shortLineage: (id) => {
         if (id == null) return '—';
-        const hex = typeof id === 'string' && id.startsWith('0x') ? id.slice(2).toUpperCase() : BigInt(id).toString(16).toUpperCase();
-        return '0x' + hex.slice(-8);
+        try {
+          if (typeof id === 'string' && !/^0x[0-9a-f]+$/i.test(id)) return id.slice(-14);
+          const hex = typeof id === 'string' && id.startsWith('0x') ? id.slice(2).toUpperCase() : BigInt(id).toString(16).toUpperCase();
+          return '0x' + hex.slice(-8);
+        } catch (e) { return String(id).slice(-14); }
       },
       number: (n) => (n ?? 0).toLocaleString('en-US'),
       bytes: (b) => {
@@ -440,6 +451,20 @@ class SentinelDashboard {
       this.state.csrf = csrf.csrf || '';
     } catch (e) { /* unauthenticated → api() redirects */ }
     try {
+      const meRes = await fetch(`${this.API_BASE}/me`, { credentials: 'same-origin' });
+      if (meRes.ok) {
+        const me = await meRes.json();
+        if (me.user) {
+          this.state.user = me.user;
+          const btn = this.$('#account-btn');
+          if (btn) {
+            btn.textContent = me.user.role === 'admin' ? 'Admin' : 'Account';
+            btn.title = `${me.user.username} · ${me.user.role} · account & admin`;
+          }
+        }
+      }
+    } catch (e) { /* non-fatal; role-gated endpoints enforce server-side */ }
+    try {
       const m = await (await fetch(`${this.API_BASE}/mode`)).json();
       this.setModeBadge(m.mode || 'learn');
     } catch (e) {}
@@ -636,6 +661,7 @@ class SentinelDashboard {
     const stale = latest && (now - latest) > 300
       ? `last event ${this.fmtAge(latest)}` : null;
     const cveCount = this.state.cve?.count ? `CVE ${this.state.cve.count}` : null;
+    const openInc = data.open_incidents ? `${data.open_incidents} open incident${data.open_incidents !== 1 ? 's' : ''}` : null;
     el.textContent = [
       conn,
       `${evRate} events/min`,
@@ -643,6 +669,7 @@ class SentinelDashboard {
       `${lineages} lineage${lineages !== 1 ? 's' : ''}`,
       crit ? `${crit} critical` : null,
       cveCount,
+      openInc,
       stale
     ].filter(Boolean).join(' · ');
   }
@@ -1663,7 +1690,13 @@ class SentinelDashboard {
       { group: 'View', label: 'Toggle lineage graph', keywords: 'graph trees visualization', action: () => this.toggleGraph() },
       { group: 'View', label: 'Toggle lineage sidebar', keywords: 'sidebar lineages list', action: () => this.toggleSidebar() },
       { group: 'Actions', label: 'Install updates from git', keywords: 'update upgrade git deploy', action: () => this.startUpdate() },
-      { group: 'Actions', label: 'Update CVE definitions (CISA KEV)', keywords: 'cve vulnerability kev definitions intel update', action: () => this.updateCveDefinitions() }
+      { group: 'Actions', label: 'Update CVE definitions (CISA KEV)', keywords: 'cve vulnerability kev definitions intel update', action: () => this.updateCveDefinitions() },
+      { group: 'Account', label: 'Account & security (password, 2FA, sessions)', keywords: 'account password 2fa totp two factor sessions security logout', action: () => this.openAdminPanel('account') },
+      { group: 'Account', label: 'Log out', keywords: 'logout sign out exit', action: () => this.logout() },
+      { group: 'Admin', label: 'Manage users & roles', keywords: 'admin users roles access control accounts', action: () => this.openAdminPanel('users') },
+      { group: 'Admin', label: 'Active sessions (admin)', keywords: 'sessions devices login active admin', action: () => this.openAdminPanel('sessions') },
+      { group: 'Incidents', label: 'Incident reports', keywords: 'incident reports ir report download', action: () => this.openReportsPanel() },
+      { group: 'Incidents', label: 'Generate incident report for selected lineage', keywords: 'incident report generate snapshot lineage', action: () => this.generateReportForSelection() }
     );
     return items;
   }
@@ -1841,6 +1874,10 @@ class SentinelDashboard {
         : this.el('button', { class: 'btn-secondary', text: 'Trust', onclick: () => this.trustLineage(tree.lineage_id) }),
       this.el('button', { class: 'btn-secondary', text: 'Copy ID', onclick: () => { navigator.clipboard?.writeText(this.fmt.lineage(tree.lineage_id)); this.showToast('Lineage ID copied', 'success'); } })
     ];
+    if (this._canOperate()) {
+      actionButtons.push(this.el('button', { class: 'btn-secondary', text: 'Generate report',
+        onclick: () => this.generateReport(String(this.fmt.lineage(tree.lineage_id))) }));
+    }
     const actions = this.el('div', { class: 'inspector-actions' }, actionButtons);
 
     content.append(
@@ -1854,6 +1891,442 @@ class SentinelDashboard {
     ])));
   }
 
+
+  // ─── Account, admin & incident reports ───
+  _panelSection(title, children = []) {
+    return this.el('div', { class: 'panel-section' }, [
+      this.el('h3', { text: title }), ...children
+    ]);
+  }
+
+  _cell(content) {
+    const td = this.el('td', {});
+    if (content == null) td.textContent = '—';
+    else if (Array.isArray(content)) {
+      content.forEach(c => td.appendChild(c instanceof Node ? c : document.createTextNode(String(c))));
+    } else if (content instanceof Node) td.appendChild(content);
+    else td.textContent = String(content);
+    return td;
+  }
+
+  _table(headers, rows) {
+    const head = this.el('tr', {}, headers.map(h => this.el('th', { text: h })));
+    const tbody = this.el('tbody', {}, rows.map(r => this.el('tr', {}, r.map(c => this._cell(c)))));
+    return this.el('table', { class: 'panel-table' }, [
+      this.el('thead', {}, [head]), tbody
+    ]);
+  }
+
+  async logout() {
+    try { await fetch(`${this.API_BASE}/logout`, { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+    location.href = '/login';
+  }
+
+  openAdminPanel(tab = 'account') {
+    if (tab !== 'account' && this.state.user?.role !== 'admin') {
+      this.showToast('Admin access is required for that section', 'warning');
+      tab = 'account';
+    }
+    this.state.adminOpen = true;
+    this.state.adminTab = tab;
+    this.closeReportsPanel();
+    this.els.adminPanel?.classList.remove('hidden');
+    this.renderAdminTabs();
+    this.renderAdminBody();
+    this.$('#admin-close')?.focus();
+  }
+
+  closeAdminPanel() {
+    this.state.adminOpen = false;
+    this.els.adminPanel?.classList.add('hidden');
+    this.$('#account-btn')?.focus();
+  }
+
+  renderAdminTabs() {
+    const tabs = this.els.adminTabs;
+    if (!tabs) return;
+    const list = [['account', 'Account']];
+    if (this.state.user?.role === 'admin') {
+      list.push(['users', 'Users'], ['sessions', 'Sessions']);
+    }
+    tabs.replaceChildren(...list.map(([id, label]) => this.el('button', {
+      class: `panel-tab${this.state.adminTab === id ? ' is-active' : ''}`,
+      type: 'button', role: 'tab', text: label,
+      'aria-selected': this.state.adminTab === id ? 'true' : 'false',
+      onclick: () => { this.state.adminTab = id; this.renderAdminTabs(); this.renderAdminBody(); }
+    })));
+  }
+
+  async renderAdminBody() {
+    const body = this.els.adminBody;
+    if (!body) return;
+    body.replaceChildren(this.el('div', { class: 'panel-empty', text: 'Loading…' }));
+    try {
+      if (this.state.adminTab === 'users') await this.renderUsers(body);
+      else if (this.state.adminTab === 'sessions') await this.renderSessions(body);
+      else await this.renderAccount(body);
+    } catch (e) {
+      body.replaceChildren(this.el('div', { class: 'panel-empty', text: `Could not load: ${e.message}` }));
+    }
+  }
+
+  async renderAccount(body) {
+    const [me, sessionsResp] = await Promise.all([this.api('/me'), this.api('/me/sessions')]);
+    const user = me.user;
+    this.state.user = user;
+    const sessions = sessionsResp.sessions || [];
+    const roleNote = user.role === 'admin' ? 'Full control: users, policies, updates and incident reports.'
+      : user.role === 'operator' ? 'Can triage, block/trust lineages and work incidents. Policy and user changes need an admin.'
+      : 'Read-only access to telemetry, incidents and diagnostics.';
+    const profile = this._panelSection('Signed in', [
+      this.el('p', { class: 'panel-muted' }, ['Signed in as ', this.el('strong', { text: user.username }), ` (${user.role}) — `, roleNote]),
+      this.el('div', { class: 'panel-actions' }, [
+        this.el('button', { class: 'btn-secondary btn-sm', text: 'Log out', onclick: () => this.logout() })
+      ])
+    ]);
+
+    const curPw = this.el('input', { class: 'panel-input', type: 'password',
+      autocomplete: 'current-password', placeholder: 'Current password', 'aria-label': 'Current password' });
+    const newPw = this.el('input', { class: 'panel-input', type: 'password',
+      autocomplete: 'new-password', placeholder: 'New password (12+ chars)', 'aria-label': 'New password' });
+    const pwBtn = this.el('button', { class: 'btn-primary btn-sm', text: 'Change password', onclick: async () => {
+      if (!curPw.value || !newPw.value) { this.showToast('Enter current and new password', 'warning'); return; }
+      try {
+        const r = await this.api('/me/password', { method: 'POST',
+          body: JSON.stringify({ current_password: curPw.value, new_password: newPw.value }) });
+        this.state.csrf = r.csrf || this.state.csrf;
+        this.state.user = r.user || this.state.user;
+        curPw.value = ''; newPw.value = '';
+        this.showToast('Password changed; other sessions were signed out', 'success');
+        await this.renderAdminBody();
+      } catch (e) { this.showToast(e.message, 'error'); }
+    } });
+    const passwordSec = this._panelSection('Password', [
+      this.el('p', { class: 'panel-muted', text: 'Changing your password signs out every other session for this account.' }),
+      this.el('div', { class: 'panel-form' }, [
+        this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'Current' }), curPw]),
+        this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'New' }), newPw]),
+        pwBtn
+      ])
+    ]);
+
+    const totpSec = this.el('div', { class: 'panel-section' }, [
+      this.el('h3', { text: 'Two-factor authentication' })
+    ]);
+    if (user.totp_enabled) {
+      const pw = this.el('input', { class: 'panel-input', type: 'password',
+        autocomplete: 'current-password', placeholder: 'Password to confirm', 'aria-label': 'Password to disable 2FA' });
+      totpSec.append(
+        this.el('p', { class: 'panel-muted', text: 'Enabled. Sign-in requires an authenticator code or a one-time recovery code.' }),
+        this.el('div', { class: 'panel-form' }, [
+          this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'Confirm password' }), pw]),
+          this.el('button', { class: 'btn-secondary btn-sm', text: 'Disable 2FA', onclick: async () => {
+            if (!pw.value) { this.showToast('Password is required', 'warning'); return; }
+            try {
+              await this.api('/me/totp/disable', { method: 'POST', body: JSON.stringify({ password: pw.value }) });
+              this.showToast('Two-factor authentication disabled', 'success');
+              await this.renderAdminBody();
+            } catch (e) { this.showToast(e.message, 'error'); }
+          } })
+        ])
+      );
+    } else {
+      const box = this.el('div', {});
+      totpSec.append(
+        this.el('p', { class: 'panel-muted', text: 'Strongly recommended for admin accounts. Use any TOTP authenticator app; recovery codes are shown once.' }),
+        this.el('button', { class: 'btn-secondary btn-sm', text: 'Set up two-factor', onclick: async () => {
+          try {
+            const setup = await this.api('/me/totp/setup', { method: 'POST', body: '{}' });
+            const code = this.el('input', { class: 'panel-input', inputmode: 'numeric',
+              autocomplete: 'one-time-code', placeholder: '6-digit code', 'aria-label': 'Authenticator code' });
+            const enableBtn = this.el('button', { class: 'btn-primary btn-sm', text: 'Verify & enable', onclick: async () => {
+              try {
+                const r = await this.api('/me/totp/enable', { method: 'POST', body: JSON.stringify({ code: code.value.trim() }) });
+                const done = this.el('button', { class: 'btn-secondary btn-sm', text: 'Done', onclick: () => this.renderAdminBody() });
+                box.replaceChildren(
+                  this.el('p', { class: 'panel-muted', text: 'Two-factor authentication is enabled. Save these one-time recovery codes now — they will not be shown again.' }),
+                  this.el('pre', { class: 'panel-pre', text: (r.recovery_codes || []).join('\n') }),
+                  done
+                );
+                this.state.user = { ...this.state.user, totp_enabled: true };
+                this.showToast('Two-factor authentication enabled', 'success');
+              } catch (e) { this.showToast(e.message, 'error'); }
+            } });
+            box.replaceChildren(
+              this.el('p', { class: 'panel-muted', text: '1. Add this secret to your authenticator app (manual key or URI).' }),
+              this.el('code', { class: 'panel-code', text: `Secret: ${setup.secret}` }),
+              this.el('code', { class: 'panel-code', text: setup.otpauth_uri }),
+              this.el('div', { class: 'panel-form' }, [code, enableBtn])
+            );
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } })
+      );
+      totpSec.append(box);
+    }
+
+    const sessRows = sessions.map(s => [
+      s.current ? 'This session' : (s.jti || '').slice(0, 10) + '…',
+      s.ip || '—', this.fmt.date(s.created_at), this.fmt.date(s.last_seen),
+      s.current ? 'current' : this.el('button', { class: 'btn-danger btn-sm', text: 'Revoke',
+        onclick: async () => {
+          if (!confirm('Sign out this session?')) return;
+          try {
+            await this.api(`/me/sessions/${encodeURIComponent(s.jti)}/revoke`, { method: 'POST', body: '{}' });
+            this.showToast('Session revoked', 'success');
+            await this.renderAdminBody();
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } })
+    ]);
+    const sessionsSec = this._panelSection('Active sessions', [
+      this.el('p', { class: 'panel-muted', text: 'Revoke a session to sign that device out immediately.' }),
+      this._table(['Session', 'IP', 'Signed in', 'Last seen', ''], sessRows)
+    ]);
+    body.replaceChildren(profile, passwordSec, totpSec, sessionsSec);
+  }
+
+  async renderUsers(body) {
+    const data = await this.api('/users');
+    const users = data.users || [];
+    const un = this.el('input', { class: 'panel-input', autocomplete: 'off', placeholder: 'username', 'aria-label': 'New username' });
+    const pw = this.el('input', { class: 'panel-input', type: 'password', autocomplete: 'new-password', placeholder: 'password (12+ chars)', 'aria-label': 'New user password' });
+    const roleSel = this.el('select', { class: 'panel-input', 'aria-label': 'New user role' }, ['viewer', 'operator', 'admin'].map(r => this.el('option', { value: r, text: r })));
+    const addSec = this._panelSection('Add user', [
+      this.el('div', { class: 'panel-form' }, [
+        this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'Username' }), un]),
+        this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'Password' }), pw]),
+        this.el('div', { class: 'panel-field' }, [this.el('label', { text: 'Role' }), roleSel]),
+        this.el('button', { class: 'btn-primary btn-sm', text: 'Create user', onclick: async () => {
+          try {
+            await this.api('/users', { method: 'POST', body: JSON.stringify({
+              username: un.value.trim(), password: pw.value, role: roleSel.value }) });
+            this.showToast(`User ${un.value.trim()} created`, 'success');
+            await this.renderAdminBody();
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } })
+      ])
+    ]);
+    const self = this.state.user?.username;
+    const rows = users.map(u => {
+      const role = this.el('select', { class: 'panel-input', 'aria-label': `Role for ${u.username}`, onchange: async (ev) => {
+        try {
+          await this.api(`/users/${encodeURIComponent(u.username)}/role`, { method: 'POST',
+            body: JSON.stringify({ role: ev.target.value }) });
+          this.showToast(`${u.username} is now ${ev.target.value}`, 'success');
+          await this.renderAdminBody();
+        } catch (e) { this.showToast(e.message, 'error'); await this.renderAdminBody(); }
+      } }, ['viewer', 'operator', 'admin'].map(r => this.el('option', { value: r, text: r })));
+      role.value = u.role;
+      const actions = [];
+      if (u.username !== self) {
+        actions.push(this.el('button', { class: 'btn-secondary btn-sm', text: 'Reset password', onclick: async () => {
+          const next = prompt(`New password for ${u.username} (min 12 chars):`);
+          if (!next) return;
+          try {
+            await this.api(`/users/${encodeURIComponent(u.username)}/password`, { method: 'POST',
+              body: JSON.stringify({ password: next }) });
+            this.showToast(`Password reset for ${u.username}`, 'success');
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } }));
+        actions.push(this.el('button', { class: 'btn-secondary btn-sm', text: 'Revoke sessions', onclick: async () => {
+          if (!confirm(`Sign out all sessions for ${u.username}?`)) return;
+          try {
+            const r = await this.api(`/users/${encodeURIComponent(u.username)}/sessions/revoke`, { method: 'POST', body: '{}' });
+            this.showToast(`Revoked ${r.revoked || 0} session(s)`, 'success');
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } }));
+        actions.push(this.el('button', { class: 'btn-secondary btn-sm', text: 'Reset 2FA', onclick: async () => {
+          if (!confirm(`Disable two-factor authentication for ${u.username}?`)) return;
+          try {
+            await this.api(`/users/${encodeURIComponent(u.username)}/totp/reset`, { method: 'POST', body: '{}' });
+            this.showToast(`2FA reset for ${u.username}`, 'success');
+            await this.renderAdminBody();
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } }));
+        actions.push(this.el('button', { class: u.disabled ? 'btn-primary btn-sm' : 'btn-secondary btn-sm',
+          text: u.disabled ? 'Enable' : 'Disable', onclick: async () => {
+            try {
+              await this.api(`/users/${encodeURIComponent(u.username)}/${u.disabled ? 'enable' : 'disable'}`, { method: 'POST', body: '{}' });
+              this.showToast(`${u.username} ${u.disabled ? 'enabled' : 'disabled'}`, 'success');
+              await this.renderAdminBody();
+            } catch (e) { this.showToast(e.message, 'error'); }
+          } }));
+        actions.push(this.el('button', { class: 'btn-danger btn-sm', text: 'Delete', onclick: async () => {
+          if (!confirm(`Delete ${u.username}? Their sessions are revoked immediately.`)) return;
+          try {
+            await this.api(`/users/${encodeURIComponent(u.username)}`, { method: 'DELETE' });
+            this.showToast(`User ${u.username} deleted`, 'success');
+            await this.renderAdminBody();
+          } catch (e) { this.showToast(e.message, 'error'); }
+        } }));
+      } else {
+        actions.push(this.el('span', { class: 'panel-muted', text: 'this account' }));
+      }
+      return [
+        u.username, role, u.totp_enabled ? 'enabled' : 'off',
+        u.disabled ? 'disabled' : 'active',
+        u.last_login ? this.fmt.date(u.last_login) : '—',
+        this.el('div', { class: 'panel-actions' }, actions)
+      ];
+    });
+    const usersSec = this._panelSection('Users', [
+      this.el('p', { class: 'panel-muted', text: 'Roles: admin (everything), operator (triage + block/trust + incidents), viewer (read-only). The last enabled admin cannot be removed.' }),
+      this._table(['User', 'Role', '2FA', 'Status', 'Last login', 'Actions'], rows)
+    ]);
+    body.replaceChildren(addSec, usersSec);
+  }
+
+  async renderSessions(body) {
+    const data = await this.api('/sessions');
+    const sessions = data.sessions || [];
+    const rows = sessions.map(s => [
+      s.username, (s.jti || '').slice(0, 10) + '…', s.ip || '—',
+      this.fmt.date(s.created_at), this.fmt.date(s.last_seen),
+      s.current ? 'current' : this.el('button', { class: 'btn-danger btn-sm', text: 'Revoke', onclick: async () => {
+        if (!confirm(`Revoke session for ${s.username}?`)) return;
+        try {
+          await this.api(`/sessions/${encodeURIComponent(s.jti)}/revoke`, { method: 'POST', body: '{}' });
+          this.showToast('Session revoked', 'success');
+          await this.renderAdminBody();
+        } catch (e) { this.showToast(e.message, 'error'); }
+      } })
+    ]);
+    const sec = this._panelSection('All active sessions', [
+      this.el('p', { class: 'panel-muted', text: 'Admin view across accounts. Revoking takes effect on the next request.' }),
+      rows.length ? this._table(['User', 'Session', 'IP', 'Signed in', 'Last seen', ''], rows)
+        : this.el('div', { class: 'panel-empty', text: 'No active sessions.' })
+    ]);
+    body.replaceChildren(sec);
+  }
+
+  openReportsPanel() {
+    this.state.reportsOpen = true;
+    this.closeAdminPanel();
+    this.els.reportsPanel?.classList.remove('hidden');
+    this.$('#reports-close')?.focus();
+    this.loadIncidents();
+  }
+
+  closeReportsPanel() {
+    this.state.reportsOpen = false;
+    this.els.reportsPanel?.classList.add('hidden');
+  }
+
+  _canOperate() {
+    return ['admin', 'operator'].includes(this.state.user?.role);
+  }
+
+  async loadIncidents() {
+    const body = this.els.reportsBody;
+    if (!body) return;
+    body.replaceChildren(this.el('div', { class: 'panel-empty', text: 'Loading…' }));
+    try {
+      const data = await this.api('/incidents');
+      const list = data.incidents || [];
+      const lineage = this.el('input', { class: 'panel-input', placeholder: 'lineage id (0x…)', 'aria-label': 'Lineage ID for manual report',
+        value: this.state.selectedLineage != null ? this.fmt.lineage(this.state.selectedLineage) : '' });
+      const form = this._panelSection('Generate a report', [
+        this.el('p', { class: 'panel-muted', text: 'Reports are generated automatically for HIGH/CRITICAL detections and kill/block actions. You can also snapshot any lineage manually.' }),
+        this._canOperate()
+          ? this.el('div', { class: 'panel-form' }, [lineage,
+              this.el('button', { class: 'btn-primary btn-sm', text: 'Generate report', onclick: () => this.generateReport(lineage.value.trim()) })])
+          : this.el('p', { class: 'panel-muted', text: 'Your role can view reports; operator or admin can generate or change status.' })
+      ]);
+      const items = list.map(inc => this.el('div', { class: 'report-item' }, [
+        this.el('div', {}, [
+          this.el('div', { class: 'report-meta' }, [
+            this.el('span', { class: `panel-pill ${inc.severity === 'CRITICAL' ? 'is-crit' : inc.severity === 'HIGH' ? 'is-high' : ''}`, text: inc.severity }),
+            this.el('span', { class: `panel-pill ${inc.status === 'open' ? 'is-open' : ''}`, text: inc.status }),
+            this.el('span', { text: inc.id }),
+            this.el('span', { text: inc.host || 'unknown host' }),
+            this.el('span', { text: this.fmt.date(inc.updated_at) })
+          ]),
+          this.el('div', { class: 'report-title', text: inc.title || 'Suspicious activity' }),
+          this.el('div', { class: 'report-meta' }, [
+            this.el('span', { text: `${this.fmt.shortLineage(inc.lineage_id)} · ${inc.threat_count || 0} threat(s) · ${inc.event_count || 0} event(s)` })
+          ])
+        ]),
+        this.el('div', { class: 'panel-actions' }, [
+          this.el('button', { class: 'btn-secondary btn-sm', text: 'View', onclick: () => this.viewIncident(inc.id) }),
+          this.el('a', { class: 'btn-secondary btn-sm', text: 'Download',
+            href: `${this.API_BASE}/incidents/${encodeURIComponent(inc.id)}/download`,
+            download: `${inc.id}.md` })
+        ])
+      ]));
+      const listSec = this._panelSection(`Incidents (${list.length})`, [
+        items.length ? this.el('div', {}, items) : this.el('div', { class: 'panel-empty', text: 'No incident reports yet. They appear automatically when a threat is detected.' })
+      ]);
+      body.replaceChildren(form, listSec);
+    } catch (e) {
+      body.replaceChildren(this.el('div', { class: 'panel-empty', text: `Could not load incidents: ${e.message}` }));
+    }
+  }
+
+  async viewIncident(id) {
+    const body = this.els.reportsBody;
+    if (!body) return;
+    body.replaceChildren(this.el('div', { class: 'panel-empty', text: 'Loading report…' }));
+    try {
+      const data = await this.api(`/incidents/${encodeURIComponent(id)}`);
+      const inc = data.incident;
+      const back = this.el('button', { class: 'btn-secondary btn-sm', text: '← Back to reports', onclick: () => this.loadIncidents() });
+      const actions = [back,
+        this.el('a', { class: 'btn-secondary btn-sm', text: 'Download .md',
+          href: `${this.API_BASE}/incidents/${encodeURIComponent(inc.id)}/download`,
+          download: `${inc.id}.md` })];
+      if (this._canOperate()) {
+        for (const status of ['open', 'acknowledged', 'closed']) {
+          if (inc.status === status) continue;
+          actions.push(this.el('button', { class: 'btn-secondary btn-sm', text: `Mark ${status}`, onclick: () => this.updateIncidentStatus(inc.id, status) }));
+        }
+        actions.push(this.el('button', { class: 'btn-secondary btn-sm', text: 'Regenerate', onclick: () => this.regenerateIncident(inc.id) }));
+      }
+      body.replaceChildren(
+        this.el('div', { class: 'panel-actions', style: { marginBottom: '12px' } }, actions),
+        this.el('pre', { class: 'panel-pre', text: inc.report_md || '(report body unavailable)' })
+      );
+    } catch (e) {
+      body.replaceChildren(this.el('div', { class: 'panel-empty', text: `Could not load report: ${e.message}` }));
+    }
+  }
+
+  async generateReport(lineageId) {
+    if (!lineageId) { this.showToast('Enter or select a lineage first', 'warning'); return; }
+    try {
+      const r = await this.api('/incidents', { method: 'POST', body: JSON.stringify({ lineage_id: lineageId }) });
+      this.showToast(`Incident report ${r.incident.id} ready`, 'success');
+      if (!this.state.reportsOpen) this.openReportsPanel();
+      await this.viewIncident(r.incident.id);
+      this.fetchStats();
+    } catch (e) { this.showToast(`Could not generate report: ${e.message}`, 'error'); }
+  }
+
+  async updateIncidentStatus(id, status) {
+    try {
+      await this.api(`/incidents/${encodeURIComponent(id)}/status`, { method: 'POST',
+        body: JSON.stringify({ status }) });
+      this.showToast(`Incident marked ${status}`, 'success');
+      await this.viewIncident(id);
+      this.fetchStats();
+    } catch (e) { this.showToast(e.message, 'error'); }
+  }
+
+  async regenerateIncident(id) {
+    try {
+      await this.api(`/incidents/${encodeURIComponent(id)}/regenerate`, { method: 'POST', body: '{}' });
+      this.showToast('Report regenerated from current telemetry', 'success');
+      await this.viewIncident(id);
+    } catch (e) { this.showToast(e.message, 'error'); }
+  }
+
+  async generateReportForSelection() {
+    let lineageId = this.state.selectedLineage;
+    if (lineageId == null) {
+      const input = prompt('Lineage ID for the incident report (0x…):');
+      if (!input) return;
+      lineageId = input.trim();
+    }
+    await this.generateReport(String(this.fmt.lineage(lineageId)));
+  }
 
   // ─── Actions ───
   exportJSON() {
@@ -1899,6 +2372,16 @@ class SentinelDashboard {
       if (e.key === 'Enter') { e.preventDefault(); this.executePaletteSelection(); return; }
       if (e.key === 'Tab') { this.trapTab(e, this.els.palette); return; }
       return;
+    }
+
+    if (this.state.adminOpen) {
+      if (e.key === 'Escape') { e.preventDefault(); this.closeAdminPanel(); return; }
+      if (e.key === 'Tab') { this.trapTab(e, this.els.adminPanel); return; }
+    }
+
+    if (this.state.reportsOpen) {
+      if (e.key === 'Escape') { e.preventDefault(); this.closeReportsPanel(); return; }
+      if (e.key === 'Tab') { this.trapTab(e, this.els.reportsPanel); return; }
     }
 
     if (this.state.detailOpen) {
@@ -1992,7 +2475,16 @@ class SentinelDashboard {
       actExport: this.data('act-export'),
       actClear: this.data('act-clear'),
       actBlockAll: this.data('act-block-all'),
-      actRefresh: this.data('act-refresh')
+      actReports: this.data('act-reports'),
+      actRefresh: this.data('act-refresh'),
+      accountBtn: this.data('account-btn'),
+      adminPanel: this.data('admin-panel'),
+      adminTabs: this.data('admin-tabs'),
+      adminBody: this.data('admin-body'),
+      adminClose: this.data('admin-close'),
+      reportsPanel: this.data('reports-panel'),
+      reportsBody: this.data('reports-body'),
+      reportsClose: this.data('reports-close')
     };
   }
 
@@ -2009,6 +2501,12 @@ class SentinelDashboard {
     this.els.actClear?.addEventListener('click', () => this.clearFeed());
     this.els.actBlockAll?.addEventListener('click', () => this.blockAllThreats());
     this.els.actRefresh?.addEventListener('click', () => this.refreshAll());
+    this.els.actReports?.addEventListener('click', () => this.openReportsPanel());
+    this.els.accountBtn?.addEventListener('click', () => this.openAdminPanel('account'));
+    this.els.adminClose?.addEventListener('click', () => this.closeAdminPanel());
+    this.els.reportsClose?.addEventListener('click', () => this.closeReportsPanel());
+    this.els.adminPanel?.addEventListener('click', (e) => { if (e.target === this.els.adminPanel) this.closeAdminPanel(); });
+    this.els.reportsPanel?.addEventListener('click', (e) => { if (e.target === this.els.reportsPanel) this.closeReportsPanel(); });
     this.data('graph-center')?.addEventListener('click', () => this.graphCenterRoot());
     this.data('graph-zoom-in')?.addEventListener('click', () => this.graphZoom(1.2));
     this.data('graph-zoom-out')?.addEventListener('click', () => this.graphZoom(1 / 1.2));

@@ -49,6 +49,10 @@ class TestPasswords(unittest.TestCase):
 
 
 class TestSessions(unittest.TestCase):
+    def setUp(self):
+        sa.ensure_user("admin", os.getenv("SENTINEL_ADMIN_PASSWORD", "test-admin-pw"))
+        sa.ensure_user("alice", "test-password-1234", role="viewer")
+
     def test_create_verify(self):
         tok = sa.session_create(ttl=60)
         self.assertTrue(sa.session_verify(tok))
@@ -114,9 +118,9 @@ class TestLoginThrottle(unittest.TestCase):
 
 class TestUsersAndAudit(unittest.TestCase):
     def test_ensure_user_idempotent_and_check(self):
-        sa.ensure_user("demo", "pw-one-longer")
+        sa.ensure_user("demo", "pw-one-longer", role="viewer")
         self.assertTrue(sa.check_user("demo", "pw-one-longer"))
-        sa.ensure_user("demo", "pw-one-longer")  # ON CONFLICT DO NOTHING → original pw
+        sa.ensure_user("demo", "pw-one-longer", role="viewer")  # ON CONFLICT DO NOTHING → original pw
         self.assertTrue(sa.check_user("demo", "pw-one-longer"))
         self.assertFalse(sa.check_user("demo", "pw-two-longer"))
 

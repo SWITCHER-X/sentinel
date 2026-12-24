@@ -36,6 +36,7 @@ _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sentinel_auth as sa  # noqa: E402
 import sentinel_diagnostics as diag  # noqa: E402
 import sentinel_cve as cve_intel  # noqa: E402
+import sentinel_incidents as incidents  # noqa: E402
 
 # ─── State Backend ───
 from state import create_state_backend  # noqa: E402
@@ -103,7 +104,7 @@ for _sec in REQUIRED_SECRETS:
 AGENT_KEY = os.getenv("SENTINEL_AGENT_KEY")
 _admin_user = os.getenv("SENTINEL_ADMIN_USER", "admin")
 _admin_pw = os.getenv("SENTINEL_ADMIN_PASSWORD")
-sa.ensure_user(_admin_user, _admin_pw, reset=True)
+sa.ensure_user(_admin_user, _admin_pw, reset=False)
 
 PUBLIC_PATHS = ("/login", "/health", "/favicon.ico")   # /metrics needs auth, see _metrics_ok
 ADMIN_WRITE_PREFIXES = ("/api/v1/rules", "/api/v1/geo", "/api/v1/lineage/")
@@ -125,6 +126,51 @@ def _is_agent(req):
 def _session_ok(req):
     tok = req.cookies.get("sentinel_session", "")
     return bool(tok) and sa.session_verify(tok)
+
+
+def _claims():
+    tok = request.cookies.get(SESSION_COOKIE, "")
+    return sa.session_claims(tok) if tok else None
+
+
+def _session_api(*roles):
+    """Guard a session route: live user, allowed role, CSRF on mutations."""
+    tok = request.cookies.get(SESSION_COOKIE, "")
+    claims = sa.session_claims(tok) if tok else None
+    if not claims:
+        return None, (jsonify({"error": "unauthorized"}), 401)
+    if roles and claims.get("role") not in roles:
+        return None, (jsonify({"error": "forbidden", "required_role": roles[0]}), 403)
+    if (request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and request.path != "/api/v1/logout"
+            and not sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
+        return None, (jsonify({"error": "forbidden"}), 403)
+    return claims, None
+
+
+def _role_allowed(path: str, method: str, role: str) -> bool:
+    """RBAC matrix for dashboard sessions. Agents use a separate key path."""
+    if role == "admin":
+        return True
+    if path.startswith(("/api/v1/users", "/api/v1/sessions", "/api/v1/agent/")):
+        return False
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        if path.startswith(("/api/v1/rules", "/api/v1/geo", "/api/v1/mode",
+                            "/api/v1/system/update", "/api/v1/cve/update",
+                            "/api/v1/allowlist")):
+            return False
+        if path.startswith(("/api/v1/lineage/", "/api/v1/incidents")):
+            return role == "operator"
+    return True
+
+
+def _agent_path_allowed(path: str, method: str) -> bool:
+    if method == "GET":
+        return path in ("/api/v1/telemetry", "/api/v1/agent/commands",
+                        "/api/v1/allowlist")
+    if method == "POST":
+        return path in ("/api/v1/telemetry", "/api/v1/agent/ack")
+    return False
 
 
 def _metrics_ok(req):
@@ -382,6 +428,7 @@ _last_lineage_persist = 0.0
 LINEAGE_PERSIST_INTERVAL = float(os.getenv("SENTINEL_LINEAGE_SAVE_INTERVAL", "5"))
 MAINTENANCE_INTERVAL = float(os.getenv("SENTINEL_MAINTENANCE_INTERVAL", "300"))
 EVENT_RETENTION_DAYS = float(os.getenv("SENTINEL_EVENT_RETENTION_DAYS", "14"))
+INCIDENT_RETENTION_DAYS = float(os.getenv("SENTINEL_INCIDENT_RETENTION_DAYS", "90"))
 LINEAGE_RETENTION_HOURS = float(os.getenv("SENTINEL_LINEAGE_RETENTION_HOURS", "24"))
 LINEAGE_MEMORY_MAX = int(os.getenv("SENTINEL_LINEAGE_MEMORY_MAX", "5000"))
 _last_maintenance = 0.0
@@ -396,6 +443,7 @@ def _maintain() -> None:
     retention = EVENT_RETENTION_DAYS * 86400
     sa.prune_events(retention)
     sa.prune_auxiliary(retention)
+    incidents.prune(INCIDENT_RETENTION_DAYS * 86400)
 
 
 def _persist_lineage(force: bool = False) -> None:
@@ -620,27 +668,35 @@ def static_files(filename):
 @app.before_request
 def _auth_gate():
     p = request.path
-    # Admin writes (rules, geo policy, lineage block/trust) need a dashboard session
-    # AND a CSRF token. The shared agent key must never be enough to change policy.
-    if request.method in ("POST", "PUT", "DELETE") and p.startswith(ADMIN_WRITE_PREFIXES):
-        tok = request.cookies.get("sentinel_session", "")
-        if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
-            return jsonify({"error": "forbidden"}), 403
-        return None
     if p == "/metrics":
         return None if _metrics_ok(request) else (jsonify({"error": "unauthorized"}), 401)
     if p in PUBLIC_PATHS or p.startswith(("/login", "/api/v1/login")):
         return None
     if any(p.startswith(o) for o in OPEN_API):
         return None
-    if p == "/" or p.startswith("/api/v1/"):
-        if _session_ok(request) or _is_agent(request):
-            return None
-        # agents authenticate with the key; browsers get redirected to login
-        if p.startswith("/api/v1/"):
-            return jsonify({"error": "unauthorized"}), 401
+    # Agent protocol endpoints authenticate with X-Sentinel-Key, independent of
+    # any browser cookie that might also be present on the connection.
+    if _is_agent(request) and _agent_path_allowed(p, request.method):
+        return None
+    if (p.startswith("/api/v1/agent/")
+            or (p == "/api/v1/telemetry" and request.method == "POST")):
+        return jsonify({"error": "unauthorized"}), 401
+    if p != "/" and not p.startswith("/api/v1/"):
+        return None
+    tok = request.cookies.get(SESSION_COOKIE, "")
+    claims = sa.session_claims(tok) if tok else None
+    if (claims and request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and p != "/api/v1/logout"
+            and not sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
+        return jsonify({"error": "forbidden"}), 403
+    if claims:
+        if not _role_allowed(p, request.method, claims.get("role", "viewer")):
+            return jsonify({"error": "forbidden",
+                            "required_role": "admin"}), 403
+        return None
+    if p == "/":
         return redirect("/login")
-    return None
+    return jsonify({"error": "unauthorized"}), 401
 
 
 TRUST_PROXY = os.environ.get("SENTINEL_TRUST_PROXY", "0") == "1"
@@ -681,18 +737,77 @@ def api_login():
         resp.headers["Retry-After"] = str(retry)
         return resp, 429
 
-    if sa.check_user(username, password):
-        sa.login_reset(ip, username)
-        token = sa.session_create(subject=username)
-        sa.audit(username, "login", f"ip={ip}")
-        resp = make_response(jsonify({"ok": True, "csrf": sa.csrf_for(token)}))
-        _set_session_cookie(resp, token)
+    user = sa.authenticate(username, password)
+    if not user:
+        sa.login_fail(ip, username)
+        sa.audit(username or "-", "login.failed", f"ip={ip}")
+        return jsonify({"error": "invalid credentials"}), 401
+    if user["disabled"]:
+        sa.login_fail(ip, username)
+        sa.audit(username, "login.disabled", f"ip={ip}")
+        return jsonify({"error": "account disabled"}), 403
+    sa.login_reset(ip, username)
+    if user["totp_enabled"]:
+        resp = make_response(jsonify({
+            "ok": False, "totp_required": True,
+            "mfa_token": sa.mfa_challenge(username),
+        }))
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    return _login_success(username, ip, "login")
 
-    sa.login_fail(ip, username)
-    sa.audit(username or "-", "login.failed", f"ip={ip}")
-    return jsonify({"error": "invalid credentials"}), 401
+
+def _login_success(username: str, ip: str, audit_action: str):
+    user = sa.get_user(username)
+    if not user or user["disabled"]:
+        return jsonify({"error": "unauthorized"}), 401
+    token = sa.session_create(subject=username)
+    claims = sa.session_claims(token)
+    if not claims:
+        return jsonify({"error": "unauthorized"}), 401
+    sa.session_register(claims["jti"], username, claims["exp"], ip,
+                        request.headers.get("User-Agent", ""))
+    sa.record_login(username)
+    sa.audit(username, audit_action, f"ip={ip}")
+    resp = make_response(jsonify({
+        "ok": True, "csrf": sa.csrf_for(token),
+        "user": {"username": username, "role": user["role"],
+                 "totp_enabled": user["totp_enabled"]},
+    }))
+    _set_session_cookie(resp, token)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/v1/login/totp", methods=["POST"])
+def api_login_totp():
+    ip = _client_ip()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid request"}), 400
+    challenge = body.get("mfa_token")
+    code = body.get("code")
+    if not isinstance(challenge, str) or not isinstance(code, (str, int)):
+        return jsonify({"error": "invalid request"}), 400
+    username = sa.mfa_verify(challenge)
+    if not username:
+        return jsonify({"error": "login challenge expired; sign in again"}), 401
+    allowed, retry = sa.login_attempts(ip, username)
+    if not allowed:
+        resp = jsonify({"error": "too many attempts", "retry_after": retry})
+        resp.headers["Retry-After"] = str(retry)
+        return resp, 429
+    user = sa.get_user(username)
+    if not user or user["disabled"]:
+        return jsonify({"error": "invalid credentials"}), 401
+    if not user["totp_enabled"]:
+        return jsonify({"error": "two-factor is not enabled"}), 400
+    if not sa.verify_second_factor(username, str(code)):
+        sa.login_fail(ip, username)
+        sa.audit(username, "login.totp_failed", f"ip={ip}")
+        return jsonify({"error": "invalid authenticator or recovery code"}), 401
+    sa.login_reset(ip, username)
+    return _login_success(username, ip, "login.totp")
 
 
 @app.route("/api/v1/logout", methods=["POST"])
@@ -706,6 +821,278 @@ def api_logout():
     resp.delete_cookie(SESSION_COOKIE, path="/")
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@app.route("/api/v1/me", methods=["GET"])
+def api_me():
+    claims, err = _session_api()
+    if err:
+        return err
+    user = sa.get_user(claims["sub"])
+    if not user:
+        return jsonify({"error": "unauthorized"}), 401
+    return jsonify({
+        "user": user,
+        "session": {"jti": claims.get("jti"), "iat": claims.get("iat"),
+                    "exp": claims.get("exp")},
+    })
+
+
+@app.route("/api/v1/me/password", methods=["POST"])
+def api_me_password():
+    claims, err = _session_api()
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid request"}), 400
+    current = body.get("current_password")
+    new = body.get("new_password")
+    if not isinstance(current, str) or not isinstance(new, str):
+        return jsonify({"error": "invalid request"}), 400
+    user = sa.authenticate(claims["sub"], current)
+    if not user or user["disabled"]:
+        return jsonify({"error": "current password is incorrect"}), 403
+    try:
+        sa.set_password(claims["sub"], new, actor=claims["sub"], revoke_sessions=True)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    # all old sessions (including this one) were revoked; issue a fresh session
+    return _login_success(claims["sub"], _client_ip(), "password.change")
+
+
+@app.route("/api/v1/me/sessions", methods=["GET"])
+def api_me_sessions():
+    claims, err = _session_api()
+    if err:
+        return err
+    sessions = sa.list_sessions(claims["sub"])
+    for s in sessions:
+        s["current"] = s["jti"] == claims.get("jti")
+    return jsonify({"sessions": sessions})
+
+
+@app.route("/api/v1/me/sessions/<string:jti>/revoke", methods=["POST"])
+def api_me_session_revoke(jti):
+    claims, err = _session_api()
+    if err:
+        return err
+    if jti == claims.get("jti"):
+        return jsonify({"error": "use logout for the current session"}), 400
+    own = {s["jti"] for s in sa.list_sessions(claims["sub"])}
+    if jti not in own:
+        return jsonify({"error": "session not found"}), 404
+    ok = sa.revoke_session_by_jti(jti, actor=claims["sub"])
+    return jsonify({"ok": ok})
+
+
+@app.route("/api/v1/me/totp/setup", methods=["POST"])
+def api_me_totp_setup():
+    claims, err = _session_api()
+    if err:
+        return err
+    try:
+        out = sa.totp_setup(claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    sa.audit(claims["sub"], "totp.setup", claims["sub"])
+    return jsonify(out)
+
+
+@app.route("/api/v1/me/totp/enable", methods=["POST"])
+def api_me_totp_enable():
+    claims, err = _session_api()
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    code = body.get("code") if isinstance(body, dict) else None
+    if not isinstance(code, (str, int)):
+        return jsonify({"error": "code is required"}), 400
+    try:
+        recovery_codes = sa.totp_enable(claims["sub"], str(code))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "recovery_codes": recovery_codes,
+                    "totp_enabled": True})
+
+
+@app.route("/api/v1/me/totp/disable", methods=["POST"])
+def api_me_totp_disable():
+    claims, err = _session_api()
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    if not isinstance(password, str):
+        return jsonify({"error": "password is required"}), 400
+    user = sa.authenticate(claims["sub"], password)
+    if not user or user["disabled"]:
+        return jsonify({"error": "password is incorrect"}), 403
+    sa.totp_disable(claims["sub"], actor=claims["sub"])
+    return jsonify({"ok": True, "totp_enabled": False})
+
+
+@app.route("/api/v1/users", methods=["GET", "POST"])
+def api_users():
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    if request.method == "GET":
+        return jsonify({"users": sa.list_users()})
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid request"}), 400
+    username = body.get("username", "")
+    password = body.get("password", "")
+    role = body.get("role", "viewer")
+    if not all(isinstance(v, str) for v in (username, password, role)):
+        return jsonify({"error": "invalid request"}), 400
+    try:
+        user = sa.create_user(username.strip(), password, role, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "user": user}), 201
+
+
+def _target_user(username: str):
+    user = sa.get_user(username)
+    if not user:
+        return None, (jsonify({"error": "user not found"}), 404)
+    return user, None
+
+
+@app.route("/api/v1/users/<string:username>/role", methods=["POST"])
+def api_user_role(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    role = body.get("role") if isinstance(body, dict) else None
+    if not isinstance(role, str):
+        return jsonify({"error": "role is required"}), 400
+    _, err = _target_user(username)
+    if err:
+        return err
+    try:
+        sa.set_role(username, role, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True, "user": sa.get_user(username)})
+
+
+@app.route("/api/v1/users/<string:username>/password", methods=["POST"])
+def api_user_password(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    password = body.get("password") if isinstance(body, dict) else None
+    if not isinstance(password, str):
+        return jsonify({"error": "password is required"}), 400
+    _, err = _target_user(username)
+    if err:
+        return err
+    try:
+        sa.set_password(username, password, actor=claims["sub"], revoke_sessions=True)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/v1/users/<string:username>/disable", methods=["POST"])
+def api_user_disable(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    if username == claims["sub"]:
+        return jsonify({"error": "cannot disable your own account"}), 400
+    _, err = _target_user(username)
+    if err:
+        return err
+    try:
+        sa.set_disabled(username, True, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/v1/users/<string:username>/enable", methods=["POST"])
+def api_user_enable(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    _, err = _target_user(username)
+    if err:
+        return err
+    try:
+        sa.set_disabled(username, False, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/v1/users/<string:username>", methods=["DELETE"])
+def api_user_delete(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    if username == claims["sub"]:
+        return jsonify({"error": "cannot delete your own account"}), 400
+    _, err = _target_user(username)
+    if err:
+        return err
+    try:
+        sa.delete_user(username, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/v1/users/<string:username>/totp/reset", methods=["POST"])
+def api_user_totp_reset(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    _, err = _target_user(username)
+    if err:
+        return err
+    sa.totp_disable(username, actor=claims["sub"])
+    sa.audit(claims["sub"], "totp.reset", username)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/v1/users/<string:username>/sessions/revoke", methods=["POST"])
+def api_user_sessions_revoke(username):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    _, err = _target_user(username)
+    if err:
+        return err
+    count = sa.revoke_user_sessions(username, actor=claims["sub"])
+    return jsonify({"ok": True, "revoked": count})
+
+
+@app.route("/api/v1/sessions", methods=["GET"])
+def api_sessions():
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    sessions = sa.list_sessions()
+    for s in sessions:
+        s["current"] = s["jti"] == claims.get("jti")
+    return jsonify({"sessions": sessions})
+
+
+@app.route("/api/v1/sessions/<string:jti>/revoke", methods=["POST"])
+def api_session_revoke(jti):
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    if jti == claims.get("jti"):
+        return jsonify({"error": "use logout for the current session"}), 400
+    ok = sa.revoke_session_by_jti(jti, actor=claims["sub"])
+    return jsonify({"ok": ok})
 
 
 @app.after_request
@@ -841,12 +1228,16 @@ def telemetry():
 
         accepted = 0
         rows = []
+        accepted_events = []
         for data in events:
             row = _ingest_event(data)
             if row is not None:
                 rows.append(row)
+                accepted_events.append(data)
                 accepted += 1
         _persist_event_rows(rows)
+        incidents.record_batch([(data, row[0])
+                                for data, row in zip(accepted_events, rows)])
         if len(events) == 1:
             return jsonify({"status": "acknowledged",
                             "timestamp": events[0]["received_at"]}), 200
@@ -951,6 +1342,10 @@ def stats():
         data["cve"] = cve_intel.summary()
     except Exception:
         data["cve"] = {"count": 0, "fetched_at": None}
+    try:
+        data["open_incidents"] = incidents.open_count()
+    except Exception:
+        data["open_incidents"] = 0
     return jsonify(data)
 
 
@@ -978,6 +1373,96 @@ def api_cve_update():
         return jsonify({"error": str(e)[:300]}), 502
     sa.audit("admin", "cve.update", f"count={result.get('count')}")
     return jsonify({"ok": True, **result})
+
+
+@app.route("/api/v1/incidents", methods=["GET", "POST"])
+def api_incidents():
+    """List incident reports, or manually generate/refresh one for a lineage.
+
+    Reports are created automatically for HIGH/CRITICAL detections and for
+    kill/block actions; manual generation is for any lineage.
+    """
+    if request.method == "GET":
+        claims, err = _session_api()
+        if err:
+            return err
+        status = request.args.get("status")
+        return jsonify({"incidents": incidents.list_incidents(
+            limit=request.args.get("limit", 100), status=status)})
+    claims, err = _session_api("admin", "operator")
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid request"}), 400
+    lineage = body.get("lineage_id")
+    title = body.get("title")
+    if not isinstance(lineage, str) or not lineage.strip():
+        return jsonify({"error": "lineage_id is required"}), 400
+    try:
+        incident = incidents.generate_report(
+            lineage.strip(), title=title if isinstance(title, str) else None,
+            actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)[:200]}), 500
+    return jsonify({"ok": True, "incident": incident}), 201
+
+
+@app.route("/api/v1/incidents/<string:incident_id>", methods=["GET"])
+def api_incident(incident_id):
+    claims, err = _session_api()
+    if err:
+        return err
+    incident = incidents.get_incident(incident_id)
+    if not incident:
+        return jsonify({"error": "incident not found"}), 404
+    return jsonify({"incident": incident})
+
+
+@app.route("/api/v1/incidents/<string:incident_id>/download", methods=["GET"])
+def api_incident_download(incident_id):
+    claims, err = _session_api()
+    if err:
+        return err
+    incident = incidents.get_incident(incident_id)
+    if not incident:
+        return jsonify({"error": "incident not found"}), 404
+    resp = make_response(incident.get("report_md") or "")
+    resp.headers["Content-Type"] = "text/markdown; charset=utf-8"
+    resp.headers["Content-Disposition"] = (
+        f'attachment; filename="{incident_id}.md"')
+    return resp
+
+
+@app.route("/api/v1/incidents/<string:incident_id>/regenerate", methods=["POST"])
+def api_incident_regenerate(incident_id):
+    claims, err = _session_api("admin", "operator")
+    if err:
+        return err
+    incident = incidents.regenerate(incident_id, actor=claims["sub"])
+    if not incident:
+        return jsonify({"error": "incident not found"}), 404
+    return jsonify({"ok": True, "incident": incident})
+
+
+@app.route("/api/v1/incidents/<string:incident_id>/status", methods=["POST"])
+def api_incident_status(incident_id):
+    claims, err = _session_api("admin", "operator")
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    status = body.get("status") if isinstance(body, dict) else None
+    if not isinstance(status, str):
+        return jsonify({"error": "status is required"}), 400
+    try:
+        incident = incidents.set_status(incident_id, status, actor=claims["sub"])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if not incident:
+        return jsonify({"error": "incident not found"}), 404
+    return jsonify({"ok": True, "incident": incident})
 
 
 def _wire_tree(tree, lineage_id):

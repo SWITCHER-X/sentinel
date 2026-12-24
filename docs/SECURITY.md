@@ -151,6 +151,20 @@ Recommended production posture:
   validated and written atomically; old definitions survive a failed update.
   Feed content is treated as untrusted data and never generates or modifies
   detection rules.
+- Roles are enforced on every request: viewer is read-only, operator can
+  block/trust lineages and work incidents, admin controls users, policy, updates
+  and session revocation. The last enabled admin cannot be demoted, disabled or
+  deleted.
+- Optional TOTP 2FA uses RFC 6238 (SHA1/30s) with a persisted last-used step to
+  reject replays. Recovery codes are random, stored only as SHA-256 tokens and
+  consumed on use. The password step creates no session; a short-lived signed
+  MFA challenge is required before the second-factor endpoint.
+- Sessions are tracked server-side and revoked on logout, password change,
+  disable/delete, or explicit admin action. Password changes also invalidate
+  older tokens by issue time.
+- Incident reports contain telemetry and command lines; files are mode 0640
+  under `/var/lib/sentinel/reports` (sentinel-owned). Report API endpoints
+  require a session; generation/status changes require operator/admin.
 
 ## Reporting
 

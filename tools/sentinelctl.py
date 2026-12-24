@@ -112,6 +112,18 @@ class Api:
         data = self._open("POST", "/api/v1/login",
                           {"username": username, "password": password},
                           send_agent_key=False)
+        if isinstance(data, dict) and data.get("totp_required"):
+            code = os.getenv("SENTINEL_TOTP", "").strip()
+            if not code and sys.stdin.isatty():
+                code = getpass.getpass(
+                    f"SENTINEL two-factor code or recovery code for {username}: ").strip()
+            if not code:
+                raise ApiError(
+                    "two-factor authentication is required: set SENTINEL_TOTP "
+                    "to a 6-digit authenticator code or a recovery code")
+            data = self._open("POST", "/api/v1/login/totp",
+                              {"mfa_token": data.get("mfa_token", ""), "code": code},
+                              send_agent_key=False)
         if not isinstance(data, dict) or not data.get("ok") or not data.get("csrf"):
             raise ApiError("login did not return a CSRF token")
         self.csrf = data["csrf"]

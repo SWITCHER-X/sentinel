@@ -100,7 +100,8 @@ PROGRESS=0
 REQUIRED_SRC=(Makefile requirements.txt tools/serve.py tools/self_update.py
   collector/sentinel_hub_lineage.py collector/sentinel_auth.py
   collector/sentinel_diagnostics.py collector/state.py
-  collector/sentinel_cve.py tools/update_cve_definitions.py
+  collector/sentinel_cve.py collector/sentinel_incidents.py
+  tools/update_cve_definitions.py tools/admin_recovery.py
   config/rules.yaml config/geo_rules.json config/trusted_binaries.json
   deploy/sentinel-hub.service deploy/sentinel-update.service
   deploy/sentinel-cve-update.service deploy/sentinel-cve-update.timer)
@@ -307,6 +308,7 @@ else
 fi
 install -d -m 755 "$OPT"
 install -d -m 750 -o sentinel -g sentinel "$VARLIB"
+install -d -m 750 -o sentinel -g sentinel "$VARLIB/reports"
 # Sticky + group-writable: the unprivileged hub can create/replace only the
 # config files it owns (rules.yaml / geo_rules.json), never sentinel.env or
 # trusted_binaries.json (which stay root-owned).
@@ -530,6 +532,7 @@ step "Installing and starting services"
 # Management CLI: a symlink so `sentinelctl` resolves the repo root correctly.
 chmod 755 "$OPT/tools/sentinelctl.py" 2>/dev/null || true
 chmod 755 "$OPT/tools/update_cve_definitions.py" 2>/dev/null || true
+chmod 755 "$OPT/tools/admin_recovery.py" 2>/dev/null || true
 ln -sfn "$OPT/tools/sentinelctl.py" /usr/local/bin/sentinelctl
 note "installed command: sentinelctl"
 
