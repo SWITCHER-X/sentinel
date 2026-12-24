@@ -235,6 +235,7 @@ def _apply_hash_allowlist(hashes: set):
 
 SYNC_INTERVAL = int(os.getenv("SENTINEL_SYNC_INTERVAL", "5"))
 _last_sync_time = 0.0
+_pending_unblock_acks: Set[int] = set()
 
 
 def _apply_kernel_blocks():
@@ -325,6 +326,7 @@ def apply_directive(payload: dict) -> bool:
         elif ctype == "unblock_lineage":
             # Unblock is a relaxation: apply it in either mode.
             unblock_lineage(lid)
+            _pending_unblock_acks.add(lid)
         elif (ctype == "block_lineage" and cmd.get("action") == "kill"
               and ENFORCEMENT_MODE == "enforce"):
             if lid not in blocked_lineages:
@@ -345,6 +347,19 @@ def _sync_poller():
                 req.add_header("X-Sentinel-Key", AGENT_KEY)
             with urllib.request.urlopen(req, timeout=5) as r:
                 apply_directive(json.loads(r.read()))
+            if _pending_unblock_acks:
+                ids = sorted(_pending_unblock_acks)
+                payload = json.dumps(
+                    {"unblocked": [f"0x{x:016X}" for x in ids]}).encode("utf-8")
+                ack_headers = {"Content-Type": "application/json"}
+                if AGENT_KEY:
+                    ack_headers["X-Sentinel-Key"] = AGENT_KEY
+                ack_req = urllib.request.Request(
+                    f"{base}/api/v1/agent/ack", data=payload,
+                    headers=ack_headers, method="POST")
+                with urllib.request.urlopen(ack_req, timeout=5) as r:
+                    json.loads(r.read())
+                _pending_unblock_acks.difference_update(ids)
         except Exception as e:
             print(f"[-] hub sync failed: {e}")
         time.sleep(SYNC_INTERVAL)
@@ -1045,8 +1060,7 @@ def handle_exec_event(event_dict: dict):
     if ppid in lineage_tree:
         lineage_tree[ppid].children.append(pid)
 
-    lineage_trusted = (lineage_id in trusted_lineages or
-                       (parent_lineage_id and parent_lineage_id in trusted_lineages))
+    lineage_trusted = _lineage_is_trusted(lineage_id, parent_lineage_id)
 
     # Rule matching (an operator-trusted lineage is logged, never alerted/enforced)
     matched = False
@@ -1173,8 +1187,8 @@ def handle_conn_event(event_dict: dict):
 
     # Check rules for network
     entry = lineage_tree.get(pid)
-    lineage_trusted = bool(entry and (
-        lineage_id in trusted_lineages or entry.parent_lineage_id in trusted_lineages))
+    lineage_trusted = bool(entry and _lineage_is_trusted(
+        lineage_id, entry.parent_lineage_id))
     if entry and not lineage_trusted:
         for rule in rules:
             if rule.flags & RF_NETWORK and match_rule(entry, rule):
@@ -1280,7 +1294,7 @@ def handle_file_event(event_dict: dict):
 
     entry = lineage_tree.get(pid)
     parent_lid = entry.parent_lineage_id if entry else 0
-    if lineage_id in trusted_lineages or parent_lid in trusted_lineages:
+    if _lineage_is_trusted(lineage_id, parent_lid):
         return
 
     sensitive = _sensitive_file_reason(path, flags, comm)
@@ -1386,6 +1400,22 @@ def _lineage_subtree(root_id: int) -> Set[int]:
                 ids.add(e.lineage_id)
                 changed = True
     return ids
+
+
+def _lineage_is_trusted(lineage_id: int, parent_lineage_id: int = 0) -> bool:
+    """Walk the lineage ancestry: trust on a root applies to new descendants
+    even when they were discovered after the trust directive arrived."""
+    seen: Set[int] = set()
+    lid = lineage_id
+    while lid and lid not in seen:
+        if lid in trusted_lineages:
+            return True
+        seen.add(lid)
+        entry = lineage_by_id.get(lid)
+        if entry is None:
+            break
+        lid = entry.parent_lineage_id
+    return bool(parent_lineage_id and parent_lineage_id in trusted_lineages)
 
 def block_lineage(lineage_id: int, rule: Rule):
     """Block a lineage and all of its descendants (kernel map + live processes)."""

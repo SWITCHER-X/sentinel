@@ -204,6 +204,23 @@ class TestAgentActions(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn("trusted-lineage", logs[0].get("tags", []))
 
+    def test_trusted_root_covers_newly_seen_descendants(self):
+        A.ENFORCEMENT_MODE = "enforce"
+        A.trusted_lineages.add(0xAAAA)
+        A.lineage_by_id[0xBBBB] = A.LineageEntry(
+            lineage_id=0xBBBB, parent_lineage_id=0xAAAA, pid=500, ppid=1,
+            uid=1000, gid=1000, ns_pid=500, comm="bash", binary_path="/bin/bash",
+            cmdline="bash", exec_timestamp=0.0, flags=0)
+        event = self._exec_event(lineage=0xCCCC)
+        event["parent_lineage_id"] = "0x000000000000BBBB"
+        A.handle_exec_event(event)
+        self.assertEqual(
+            [a for a in A.telemetry_buffer if a.get("type") == "EXEC_THREAT"], [])
+        self.assertEqual(self.killed, [])
+        logs = [a for a in A.telemetry_buffer if a.get("type") == "EXEC_LOG"]
+        self.assertEqual(len(logs), 1)
+        self.assertIn("trusted-lineage", logs[0].get("tags", []))
+
     def test_unblock_lifts_whole_subtree(self):
         root = A.LineageEntry(lineage_id=0x1000, parent_lineage_id=0, pid=200, ppid=1,
                               uid=0, gid=0, ns_pid=200, comm="bash", binary_path="/bin/bash",

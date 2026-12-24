@@ -542,7 +542,9 @@ kbd {
   .event-row, .feed-head { grid-template-columns: 70px 66px 140px minmax(0, 1fr); }
   .event-row .ev-host, .feed-head .h-host { display: none; }
   body.mode-investigation .event-row { grid-template-columns: 70px 66px 130px 110px 56px minmax(0, 1fr); }
+  body.mode-investigation .feed-head { grid-template-columns: 70px 66px 130px 110px 56px minmax(0, 1fr); }
   body.mode-investigation .event-row .ev-lineage { display: none; }
+  body.mode-investigation .feed-head .h-lineage { display: none; }
 }
 @media (max-width: 980px) {
   .graph-pane { display: none; }
@@ -558,6 +560,7 @@ kbd {
   .event-row .ev-host, .event-row .ev-proc, .feed-head .h-host, .feed-head .h-proc { display: none; }
   .feed-head .h-rule, .feed-head .h-pid, .feed-head .h-lineage { display: none; }
   body.mode-investigation .event-row { grid-template-columns: 62px 60px minmax(0, 1fr); }
+  body.mode-investigation .feed-head { grid-template-columns: 62px 60px minmax(0, 1fr); }
   body.mode-investigation .event-row .ev-rule,
   body.mode-investigation .event-row .ev-pid,
   body.mode-investigation .event-row .ev-lineage { display: none; }
@@ -640,7 +643,7 @@ kbd {
 
   <main data-main class="feed">
     <div class="feed-head" data-feed-head aria-hidden="true">
-      <span>Time</span><span>Severity</span><span>Process</span><span>Summary</span><span class="h-host">Host</span>
+      <span>Time</span><span>Severity</span><span class="h-proc">Process</span><span>Summary</span><span class="h-host">Host</span>
     </div>
     <div class="timeline" id="timeline-container" data-timeline-container role="list" aria-label="Event feed" tabindex="0">
       <div id="timeline-rows" data-timeline-rows style="position: relative;"></div>

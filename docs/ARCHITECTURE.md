@@ -70,7 +70,8 @@ entry at fork; on successful exec it gets its own id derived from the parent's.
 
 `openat`/`openat2` read the user path once; only paths matching a bounded prefix
 list (shadow/gshadow/sudoers/ssh host keys/`/root/.ssh/`/FIM write targets,
-`/boot/`) are emitted. The old `lsm/file_open` program and the per-open
+`/boot/`, `/home/*/.ssh/` via a bounded `/.ssh/` scan) are emitted. The old
+`lsm/file_open` program and the per-open
 `open_inflight` map were removed: they emitted every open (a severe flood on web
 servers) and the LSM hook only had the basename. Relative paths are therefore
 not resolved by the kernel filter; command-line rules still cover the common
@@ -104,6 +105,10 @@ unblocking the userspace-known subtree is complete and the map stays bounded.
   into the kernel map; entering learn clears the kernel blocked map (userspace
   intent is kept for the next enforce period). `SENTINEL_DRY_RUN=1` additionally
   skips all kernel map writes (blocks, trusted paths, protected PID).
+- **Trust propagation**: trust is resolved by walking the lineage ancestry, so a
+  descendant discovered after the trust directive is still trusted. Unblock
+  directives are one-shot: the agent POSTs `/api/v1/agent/ack` and the hub stops
+  replaying them.
 - **Trust**: the hub sends the complete trusted-lineage set and each allowlist.
   Trusted lineages produce logs, not alerts or kills; trusted binaries are
   exempt from identity (non-cmdline) rules only.
@@ -161,7 +166,7 @@ by default; `SENTINEL_REDIS_URL` enables shared state and `SENTINEL_WORKERS > 1`
 `/api/v1/login`, `/logout`, `/csrf`, `/stats` (open read-only), `/telemetry`
 (GET session/key, POST agent key), `/lineage`, `/lineage/<id>` +
 `/block|/unblock|/trust|/untrust`, `/mode`, `/rules`, `/geo`, `/allowlist`,
-`/diagnostics`, `/agent/commands`, `/stream`, `/system/update`.
+`/diagnostics`, `/agent/commands`, `/agent/ack`, `/stream`, `/system/update`.
 
 ## Scaling and limits
 

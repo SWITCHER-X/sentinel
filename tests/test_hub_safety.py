@@ -80,6 +80,32 @@ class HubSafety(unittest.TestCase):
         trusted = {c["lineage_id"] for c in d["commands"] if c["type"] == "trust_lineage"}
         self.assertNotIn("0x0000000000C0FFEE", trusted)
 
+    def test_unblock_commands_are_one_shot_after_agent_ack(self):
+        lid = "0xD00D0001"
+        self.assertEqual(self.c.post(f"/api/v1/lineage/{lid}/block", headers=self.h).status_code, 200)
+        self.assertEqual(self.c.post(f"/api/v1/lineage/{lid}/trust", headers=self.h).status_code, 200)
+        d = self.c.get("/api/v1/agent/commands", headers=AGENT).get_json()
+        unblocks = [c["lineage_id"] for c in d["commands"] if c["type"] == "unblock_lineage"]
+        self.assertIn("0x00000000D00D0001", unblocks)
+        r = self.c.post("/api/v1/agent/ack", headers=AGENT,
+                        json={"unblocked": ["0x00000000D00D0001"]})
+        self.assertEqual(r.status_code, 200)
+        d = self.c.get("/api/v1/agent/commands", headers=AGENT).get_json()
+        unblocks = [c["lineage_id"] for c in d["commands"] if c["type"] == "unblock_lineage"]
+        self.assertNotIn("0x00000000D00D0001", unblocks)
+        self.assertEqual(self.c.post("/api/v1/agent/ack", json={"unblocked": []}).status_code, 401)
+
+    def test_trusted_root_marks_new_descendant_trusted(self):
+        root, child = 0xE0000001, 0xE0000002
+        r = self.c.post(f"/api/v1/lineage/0x{root:X}/trust", headers=self.h)
+        self.assertEqual(r.status_code, 200)
+        evt = {"type": "EXEC_LOG", "lineage_id": child, "parent_lineage_id": root,
+               "pid": 700, "ppid": 1, "comm": "sh", "host": "web-01"}
+        self.assertEqual(self.c.post("/api/v1/telemetry", headers=AGENT, json=evt).status_code, 200)
+        d = self.c.get("/api/v1/agent/commands", headers=AGENT).get_json()
+        trusted = {c["lineage_id"] for c in d["commands"] if c["type"] == "trust_lineage"}
+        self.assertIn(f"0x{child:016X}", trusted)
+
     def test_invalid_rule_document_is_rejected_without_writing(self):
         before = Path(hub.RULES_FILE).read_bytes()
         bad = self.c.post("/api/v1/rules", headers=self.h, json={"rules": [{"id": 1, "name": "x", "action": "NOPE", "severity": "LOW"}]})

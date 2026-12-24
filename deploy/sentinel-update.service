@@ -28,7 +28,7 @@ ProtectHome=yes
 ProtectSystem=strict
 # The updater rewrites the app tree/staging, the SQLite state dir, and the
 # systemd unit files (install_units). Everything else stays read-only.
-ReadWritePaths=/opt /opt/sentinel.staging /var/lib/sentinel /etc/systemd/system
+ReadWritePaths=/opt /var/lib/sentinel /etc/systemd/system
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes

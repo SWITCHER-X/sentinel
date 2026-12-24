@@ -519,6 +519,18 @@ static __always_inline int _write_flags(int flags) {
     return flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND);
 }
 
+// Bounded, constant-offset scan for "/.ssh/" used only for /home paths
+// (so user home layouts are covered without emitting every /home open).
+static __always_inline int has_dot_ssh(const char *p) {
+    #pragma unroll
+    for (int off = 0; off < 160; off++) {
+        if (p[off] == '/' && p[off + 1] == '.' && p[off + 2] == 's' &&
+            p[off + 3] == 's' && p[off + 4] == 'h' && p[off + 5] == '/')
+            return 1;
+    }
+    return 0;
+}
+
 static __always_inline int is_sensitive_path(const char *p, int write) {
     if (write) {
         if (path_has_prefix(p, "/etc/passwd") ||
@@ -527,6 +539,7 @@ static __always_inline int is_sensitive_path(const char *p, int write) {
             path_has_prefix(p, "/etc/gshadow") ||
             path_has_prefix(p, "/etc/sudoers") ||
             path_has_prefix(p, "/etc/crontab") ||
+            path_has_prefix(p, "/etc/anacrontab") ||
             path_has_prefix(p, "/etc/cron") ||
             path_has_prefix(p, "/var/spool/cron") ||
             path_has_prefix(p, "/etc/systemd/") ||
@@ -535,11 +548,14 @@ static __always_inline int is_sensitive_path(const char *p, int write) {
             path_has_prefix(p, "/etc/ssh/ssh_host_") ||
             path_has_prefix(p, "/etc/modprobe.d/") ||
             path_has_prefix(p, "/etc/modules-load.d/") ||
+            path_has_prefix(p, "/etc/depmod.d/") ||
+            path_has_prefix(p, "/etc/default/grub") ||
             path_has_prefix(p, "/etc/ld.so.preload") ||
             path_has_prefix(p, "/etc/pam.d/") ||
             path_has_prefix(p, "/etc/init.d/") ||
             path_has_prefix(p, "/boot/") ||
-            path_has_prefix(p, "/root/.ssh/"))
+            path_has_prefix(p, "/root/.ssh/") ||
+            (path_has_prefix(p, "/home/") && has_dot_ssh(p)))
             return 1;
         return 0;
     }
@@ -548,7 +564,8 @@ static __always_inline int is_sensitive_path(const char *p, int write) {
         path_has_prefix(p, "/etc/sudoers") ||
         path_has_prefix(p, "/etc/ld.so.preload") ||
         path_has_prefix(p, "/etc/ssh/ssh_host_") ||
-        path_has_prefix(p, "/root/.ssh/"))
+        path_has_prefix(p, "/root/.ssh/") ||
+        (path_has_prefix(p, "/home/") && has_dot_ssh(p)))
         return 1;
     return 0;
 }

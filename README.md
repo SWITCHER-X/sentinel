@@ -368,6 +368,7 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | GET/POST | `/api/v1/mode` | learn/enforce mode (POST needs session + CSRF) |
 | GET/POST | `/api/v1/system/update` | update status / start staged update |
 | GET | `/api/v1/stream` | SSE live feed (session) |
+| POST | `/api/v1/agent/ack` | agent acknowledges one-shot unblock commands (agent key) |
 | GET | `/health` | liveness for the staged cutover |
 | GET | `/metrics` | Prometheus metrics (session or agent key) |
 </details>

@@ -259,6 +259,10 @@ def start_staged() -> int:
         *[f"{k}={os.environ[k]}" for k in pass_keys],
         f"SENTINEL_PORT={SPARE_PORT}",
         "SENTINEL_UPDATE_TEMPORARY=1",
+        # Verification must never touch the live auth DB or lineage snapshot.
+        f"SENTINEL_DB={STAGING / 'verify_lineage_db.json'}",
+        f"SENTINEL_DB_PATH={STAGING / 'verify_sentinel.db'}",
+        f"SENTINEL_UPDATE_STATUS={STAGING / 'verify_update.json'}",
         str(python), str(STAGING / "tools" / "serve.py"),
     ]
     log(f"starting staged hub on :{SPARE_PORT}")
@@ -338,6 +342,17 @@ def rollback_cutover() -> bool:
         shutil.copy2(saved_meta, META)
         META.chmod(0o644)
         run(["chown", f"{SERVICE_USER}:{SERVICE_USER}", str(META)])
+    # install_deps() upgraded the shared venv before cutover; restore the old
+    # release's requirement pins so rollback is not left with new dependencies.
+    old_req = ROLLBACK / "app" / "requirements.txt"
+    if old_req.exists():
+        try:
+            run([str(HOME / ".venv" / "bin" / "pip"), "install", "--quiet",
+                 "--no-input", "-r", str(old_req)], check=False)
+            run(["chown", "-R", f"{SERVICE_USER}:{SERVICE_USER}",
+                 str(HOME / ".venv")], check=False)
+        except Exception as exc:  # noqa: BLE001 - wheel/network failure is non-fatal
+            log(f"warning: could not restore previous requirements: {exc}")
     units = ROLLBACK / "units"
     if units.is_dir():
         restored_unit = False
@@ -375,6 +390,8 @@ def _cutover(commit: str) -> None:
     run([
         "rsync", "-a", "--delete",
         "--exclude", ".venv", "--exclude", ".install-meta",
+        "--exclude", "verify_sentinel.db*", "--exclude", "verify_lineage_db.json",
+        "--exclude", "verify_update.json",
         f"{STAGING}/", f"{HOME}/",
     ])
     tmp = META.with_suffix(".tmp")

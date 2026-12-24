@@ -315,9 +315,27 @@ class SentinelDashboard {
 
   // ─── API ───
   async api(path, options = {}) {
-    const headers = { 'Content-Type': 'application/json', ...options.headers };
-    if (this.state.csrf) headers['X-CSRF-Token'] = this.state.csrf;
-    const res = await fetch(`${this.API_BASE}${path}`, { ...options, headers });
+    const buildHeaders = () => {
+      const headers = { 'Content-Type': 'application/json', ...options.headers };
+      if (this.state.csrf) headers['X-CSRF-Token'] = this.state.csrf;
+      return headers;
+    };
+    const url = `${this.API_BASE}${path}`;
+    let res = await fetch(url, { ...options, headers: buildHeaders() });
+    if (res.status === 403) {
+      // A sliding session refresh or an upgrade can rotate the CSRF token
+      // while the page holds the old one; fetch the current token and retry once.
+      try {
+        const c = await fetch(`${this.API_BASE}/csrf`, { credentials: 'same-origin' });
+        if (c.ok) {
+          const j = await c.json();
+          if (j.csrf && j.csrf !== this.state.csrf) {
+            this.state.csrf = j.csrf;
+            res = await fetch(url, { ...options, headers: buildHeaders() });
+          }
+        }
+      } catch (e) { /* fall through to the normal error path */ }
+    }
     if (res.status === 401) { location.href = '/login'; throw new Error('unauthorized'); }
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;

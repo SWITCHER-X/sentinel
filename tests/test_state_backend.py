@@ -76,6 +76,8 @@ class _MiniRedis:
         return True
 
     def setex(self, k, ttl, v):
+        if int(ttl) <= 0:
+            raise ValueError("invalid expire time in 'setex' command")
         self._kv[k] = v
         self._expiry[k] = ttl
         return True
@@ -200,6 +202,7 @@ class StateBackendContract:
         self.assertIn(lid, trees)
         self.assertEqual(trees[lid]["threat_count"], 1)
         self.assertIn("42", trees[lid]["nodes"])
+        self.assertEqual(self.backend.get_lineage_tree(lid)["threat_count"], 1)
 
     def test_prune_lineage_trees_honors_cutoff_and_keep(self):
         old, keep = 0x1111, 0x2222
@@ -245,6 +248,11 @@ class StateBackendContract:
         self.assertGreater(until, time.time())
         self.backend.clear_login_failures(ip)
         self.assertEqual(self.backend.get_login_failures(ip), (0, 0))
+
+    def test_login_failures_zero_until_is_stored(self):
+        ip = "10.1.2.4"
+        self.backend.set_login_failures(ip, 1, 0)
+        self.assertEqual(self.backend.get_login_failures(ip), (1, 0))
 
     # ── aggregates ──
     def test_stats_shape(self):

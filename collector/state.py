@@ -8,7 +8,7 @@ import time
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
-from typing import Dict, List, Set, Callable
+from typing import Dict, List, Set, Callable, Optional
 
 # Try to import redis, but don't require it for InMemoryState
 try:
@@ -54,6 +54,11 @@ class StateBackend(ABC):
     @abstractmethod
     def get_lineage_trees(self) -> Dict[int, Dict]:
         """Get all lineage trees."""
+        pass
+
+    @abstractmethod
+    def get_lineage_tree(self, lineage_id: int) -> Optional[Dict]:
+        """Get one lineage tree (or None)."""
         pass
 
     @abstractmethod
@@ -188,6 +193,10 @@ class InMemoryState(StateBackend):
     def get_lineage_trees(self) -> Dict[int, Dict]:
         with self._lock:
             return dict(self._lineage_trees)
+
+    def get_lineage_tree(self, lineage_id: int) -> Optional[Dict]:
+        with self._lock:
+            return self._lineage_trees.get(lineage_id)
 
     def update_lineage_tree(self, lineage_id: int, update_fn: Callable[[Dict], None]) -> None:
         with self._lock:
@@ -397,6 +406,7 @@ class RedisState(StateBackend):
         return [e for e in reversed(data) if e.get("_seq", 0) > last_seq]
 
     def get_lineage_trees(self) -> Dict[int, Dict]:
+        self._ensure_lineage_index()
         keys = [f"{self.LINEAGE_PREFIX}{lid}"
                 for lid in self._redis.smembers(self.LINEAGE_INDEX_KEY)]
         trees = {}
@@ -406,6 +416,27 @@ class RedisState(StateBackend):
                 lineage_id = int(key.split(":")[-1], 16)
                 trees[lineage_id] = json.loads(data)
         return trees
+
+    def get_lineage_tree(self, lineage_id: int) -> Optional[Dict]:
+        data = self._redis.get(f"{self.LINEAGE_PREFIX}{lineage_id:016x}")
+        if not data:
+            return None
+        try:
+            return json.loads(data)
+        except (TypeError, ValueError):
+            return None
+
+    def _ensure_lineage_index(self) -> None:
+        """Backfill the index for trees written before the index key existed."""
+        if self._redis.smembers(self.LINEAGE_INDEX_KEY):
+            return
+        if hasattr(self._redis, "scan_iter"):
+            keys = list(self._redis.scan_iter(match=f"{self.LINEAGE_PREFIX}*"))
+        else:
+            keys = self._redis.keys(f"{self.LINEAGE_PREFIX}*")
+        for key in keys:
+            self._redis.sadd(self.LINEAGE_INDEX_KEY,
+                             key.rsplit(":", 1)[-1])
 
     def update_lineage_tree(self, lineage_id: int, update_fn: Callable[[Dict], None]) -> None:
         key = f"{self.LINEAGE_PREFIX}{lineage_id:016x}"
@@ -427,6 +458,7 @@ class RedisState(StateBackend):
             self._redis.sadd(self.LINEAGE_INDEX_KEY, f"{lineage_id:016x}")
 
     def prune_lineage_trees(self, cutoff: float, max_trees: int, keep: Set[int]) -> int:
+        self._ensure_lineage_index()
         keys = [f"{self.LINEAGE_PREFIX}{lid}"
                 for lid in self._redis.smembers(self.LINEAGE_INDEX_KEY)]
         trees = {}
@@ -486,7 +518,13 @@ class RedisState(StateBackend):
 
     def set_login_failures(self, ip: str, failures: int, until: float) -> None:
         key = f"{self.LOGIN_FAIL_PREFIX}{ip}"
-        self._redis.setex(key, int(until - time.time()) + 1, f"{failures}:{int(until)}")
+        # Redis rejects SETEX with a non-positive TTL. A zero/expired `until`
+        # means "remember the failure count, no active lockout" — keep it for
+        # a bounded tracking window instead of sending a negative TTL.
+        ttl = int(until - time.time()) + 1 if until else 3600
+        if ttl <= 0:
+            ttl = 3600
+        self._redis.setex(key, ttl, f"{failures}:{int(until)}")
 
     def clear_login_failures(self, ip: str, username: str = None) -> None:
         self._redis.delete(f"{self.LOGIN_FAIL_PREFIX}{ip}")

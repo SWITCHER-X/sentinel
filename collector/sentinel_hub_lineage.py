@@ -522,6 +522,16 @@ def update_lineage_tree(data):
 
     blocked = STATE.get_blocked_lineages()
     trusted = STATE.get_trusted_lineages()
+    inherited_trust = False
+    if trusted and lineage_id not in trusted:
+        cur = parent_id
+        seen = set()
+        while cur and cur not in seen:
+            if cur in trusted:
+                inherited_trust = True
+                break
+            seen.add(cur)
+            cur = (STATE.get_lineage_tree(cur) or {}).get("parent_lineage_id")
 
     def _apply(tree):
         if tree.get("parent_lineage_id") is None and parent_id is not None:
@@ -561,8 +571,12 @@ def update_lineage_tree(data):
             tree["blocked"] = True
         if lineage_id in trusted:
             tree["trusted"] = True
+        if inherited_trust:
+            tree["trusted"] = True
 
     STATE.update_lineage_tree(lineage_id, _apply)
+    if inherited_trust:
+        STATE.add_trusted_lineage(lineage_id)
     _persist_lineage()
 
 
@@ -1059,11 +1073,13 @@ def unblock_lineage(lid):
         return jsonify({"error": "invalid lineage id"}), 400
 
     ids = _lineage_subtree_ids(lineage_id)
+    was_blocked = bool(ids & STATE.get_blocked_lineages())
     for cid in ids:
         STATE.remove_blocked_lineage(cid)
         STATE.update_lineage_tree(cid, lambda t: t.__setitem__("blocked", False))
     _admin_block_remove(lineage_id)
-    _admin_unblock_add(lineage_id)
+    if was_blocked:
+        _admin_unblock_add(lineage_id)
     _persist_lineage(force=True)
     sa.audit("admin", "lineage.unblock", f"{lineage_id:#x}")
     return jsonify({"status": "unblocked", "lineage_id": f"0x{lineage_id:016X}"})
@@ -1081,13 +1097,15 @@ def trust_lineage(lid):
         return jsonify({"error": "invalid lineage id"}), 400
 
     ids = _lineage_subtree_ids(lineage_id)
+    was_blocked = bool(ids & STATE.get_blocked_lineages())
     for cid in ids:
         STATE.remove_blocked_lineage(cid)
         STATE.add_trusted_lineage(cid)
         STATE.update_lineage_tree(cid, lambda t: t.update(trusted=True, blocked=False))
         _admin_unblock_remove(cid)
     _admin_block_remove(lineage_id)
-    _admin_unblock_add(lineage_id)
+    if was_blocked:
+        _admin_unblock_add(lineage_id)
     _persist_lineage(force=True)
     sa.audit("admin", "lineage.trust", f"{lineage_id:#x}")
     return jsonify({"status": "trusted", "lineage_id": f"0x{lineage_id:016X}"})
@@ -1180,6 +1198,26 @@ def agent_commands():
     body["revision"] = hashlib.sha256(
         json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
     return jsonify({**body, "signature": sa.allowlist_sign(body)})
+
+
+@app.route("/api/v1/agent/ack", methods=["POST"])
+def agent_ack():
+    """One-shot unblock acknowledgement: drop delivered unblocks so they are
+    never replayed on every poll (which would keep clearing later rule blocks)."""
+    if not _is_agent(request):
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid JSON body"}), 400
+    acked = 0
+    for raw in body.get("unblocked") or []:
+        lid = _norm_lineage_id(raw)
+        if lid is None:
+            continue
+        if lid in _admin_unblocked():
+            _admin_unblock_remove(lid)
+            acked += 1
+    return jsonify({"ok": True, "acked": acked})
 
 
 def _wire_event(evt):
