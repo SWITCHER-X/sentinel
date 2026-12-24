@@ -360,9 +360,10 @@ int main(int argc, char **argv) {
         if (bpf_program__autoload(prog)) {
             const char *pname = bpf_program__name(prog);
             /* libbpf <1.0 returns ERR_PTR on failure, >=1.0 returns NULL with
-             * errno set; libbpf_get_error() handles both conventions. */
+             * errno set. A NULL is a failure on >=1.0 but libbpf_get_error(NULL)
+             * is 0, so both conditions are required to cover every version. */
             struct bpf_link *link = bpf_program__attach(prog);
-            if (!libbpf_get_error(link)) {
+            if (link && !libbpf_get_error(link)) {
                 attached++;
             } else {
                 if (is_critical_prog(pname))
