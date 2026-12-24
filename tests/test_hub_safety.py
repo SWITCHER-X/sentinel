@@ -44,6 +44,8 @@ class HubSafety(unittest.TestCase):
         self.assertEqual(r.get_json()["accepted"], 2)
         logs = self.c.get("/api/v1/telemetry", headers=AGENT).get_json()
         self.assertGreaterEqual(len([e for e in logs if e.get("type") == marker]), 2)
+        self.assertTrue(all(e.get("seq") is not None
+                            for e in logs if e.get("type") == marker))
 
     def test_empty_or_wrong_batch_is_rejected(self):
         self.assertEqual(self.c.post("/api/v1/telemetry", headers=AGENT, json=[]).status_code, 400)

@@ -1223,6 +1223,8 @@ def agent_ack():
 def _wire_event(evt):
     """Copy of an event with 64-bit ids emitted as 0x-hex strings (JS-safe)."""
     e = {k: v for k, v in evt.items() if not k.startswith("_")}
+    if "_seq" in evt:
+        e["seq"] = evt["_seq"]   # stable event id for client-side de-duplication
     lid = e.get("lineage_id")
     if isinstance(lid, int):
         e["lineage_id"] = f"0x{lid:016X}"

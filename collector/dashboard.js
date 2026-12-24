@@ -11,6 +11,7 @@ class SentinelDashboard {
       currentFilter: 'ALL',
       activeFilters: new Set(['ALL']),
       rawLogs: [],
+      seenSeqs: new Set(),
       lineageData: {},
       selectedLineage: null,
       selectedIndex: -1,
@@ -393,7 +394,11 @@ class SentinelDashboard {
 
 
   handleLiveEvent(log) {
-    log.received_at = log.ts || (Date.now() / 1000);
+    if (log.seq != null) {
+      if (this.state.seenSeqs.has(log.seq)) return;
+      this.state.seenSeqs.add(log.seq);
+    }
+    if (!log.received_at) log.received_at = log.ts || (Date.now() / 1000);
     this.state.rawLogs.unshift(log);
     if (this.state.rawLogs.length > this.MAX_LOGS) this.state.rawLogs.length = this.MAX_LOGS;
 
@@ -567,14 +572,38 @@ class SentinelDashboard {
   async fetchInitialLogs() {
     try {
       const data = await this.api('/telemetry');
-      this.state.rawLogs = Array.isArray(data) ? data : (data.events || []);
-      if (this.state.rawLogs.length > this.MAX_LOGS) this.state.rawLogs.length = this.MAX_LOGS;
-      this.state.rawLogs.forEach(l => { if (!l.received_at) l.received_at = l.ts || (Date.now() / 1000); });
+      const incoming = Array.isArray(data) ? data : (data.events || []);
+      this.state.rawLogs = this.mergeLogs(incoming, this.state.rawLogs);
+      this.state.seenSeqs = new Set(
+        this.state.rawLogs.filter(l => l.seq != null).map(l => l.seq));
       this.renderTimeline();
       this.updateHostSelect();
     } catch (e) {
       console.warn('telemetry fetch failed:', e.message);
     }
+  }
+
+  mergeLogs(incoming = [], existing = []) {
+    const out = [];
+    const seenSeq = new Set();
+    const seenKey = new Set();
+    const add = (l) => {
+      if (!l) return;
+      if (!l.received_at) l.received_at = l.ts || (Date.now() / 1000);
+      if (l.seq != null) {
+        if (seenSeq.has(l.seq)) return;
+        seenSeq.add(l.seq);
+      } else {
+        const key = [l.type, l.lineage_id, l.pid, l.received_at, l.rule_id, l.cmdline].join('|');
+        if (seenKey.has(key)) return;
+        seenKey.add(key);
+      }
+      out.push(l);
+    };
+    incoming.forEach(add);
+    existing.forEach(add);
+    out.sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0));
+    return out.slice(0, this.MAX_LOGS);
   }
 
   updateStatsUI(data) {
@@ -1830,6 +1859,7 @@ class SentinelDashboard {
   clearFeed() {
     if (!confirm('Clear the event view in this browser only?\n\nNo data is deleted from the hub or its database.')) return;
     this.state.rawLogs = [];
+    this.state.seenSeqs = new Set();
     this.state.selectedIndex = -1;
     this.renderTimeline();
     this.showToast('Local view cleared (hub data kept)', 'info');
