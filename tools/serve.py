@@ -42,12 +42,19 @@ def main() -> int:
 
     bind = f"{os.getenv('SENTINEL_BIND', '127.0.0.1')}:{os.getenv('SENTINEL_PORT', '5000')}"
     reuse_port = os.getenv("SENTINEL_REUSE_PORT", "1") == "1"
+    # In-memory state is per process: a single worker is required without Redis.
+    # With SENTINEL_REDIS_URL set, operators may raise SENTINEL_WORKERS freely.
+    default_workers = "2" if os.getenv("SENTINEL_REDIS_URL") else "1"
+    try:
+        workers = max(1, int(os.getenv("SENTINEL_WORKERS", default_workers)))
+    except ValueError:
+        workers = int(default_workers)
 
     class Application(BaseApplication):
         def load_config(self):
             cfg = {
                 "bind": bind,
-                "workers": 1,
+                "workers": workers,
                 "threads": int(os.getenv("SENTINEL_THREADS", "8")),
                 "reuse_port": reuse_port,
                 "worker_class": "gthread",

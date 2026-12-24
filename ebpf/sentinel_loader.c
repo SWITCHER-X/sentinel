@@ -54,6 +54,7 @@ struct conn_event_t {
     uint16_t dport;
     uint16_t family;
     uint64_t lineage_id;
+    uint8_t daddr6[16];
 };
 
 struct file_event_t {
@@ -132,10 +133,19 @@ static void print_exec(const struct proc_event_t *e) {
 
 static void print_conn(const struct conn_event_t *e) {
     char comm[32];
+    char daddr6[33] = "";
     json_escape(e->comm, comm, sizeof(comm));
-    printf("{\"t\":\"conn\",\"pid\":%u,\"ns_pid\":%u,\"lineage_id\":\"0x%016llX\",\"comm\":\"%s\",\"daddr\":%u,\"dport\":%u,\"family\":%u}\n",
+    if (e->family == 10) {
+        static const char hexd[] = "0123456789abcdef";
+        for (int i = 0; i < 16; i++) {
+            daddr6[i * 2] = hexd[(e->daddr6[i] >> 4) & 0xf];
+            daddr6[i * 2 + 1] = hexd[e->daddr6[i] & 0xf];
+        }
+        daddr6[32] = '\0';
+    }
+    printf("{\"t\":\"conn\",\"pid\":%u,\"ns_pid\":%u,\"lineage_id\":\"0x%016llX\",\"comm\":\"%s\",\"daddr\":%u,\"dport\":%u,\"family\":%u,\"daddr6\":\"%s\"}\n",
            e->pid, e->ns_pid, (unsigned long long)e->lineage_id,
-           comm, e->daddr, e->dport, e->family);
+           comm, e->daddr, e->dport, e->family, daddr6);
     fflush(stdout);
 }
 
@@ -200,6 +210,14 @@ static int update_trusted(struct bpf_object *obj, uint64_t key, bool add) {
     return bpf_map_delete_elem(fd, &key);
 }
 
+static int update_protected(struct bpf_object *obj, uint32_t pid, bool add) {
+    int fd = get_map_fd(obj, "protected_pids");
+    if (fd < 0) return -1;
+    uint8_t one = 1;
+    if (add) return bpf_map_update_elem(fd, &pid, &one, BPF_ANY);
+    return bpf_map_delete_elem(fd, &pid);
+}
+
 /* ---- Ring buffer callbacks ---- */
 static int on_exec(void *ctx, void *data, size_t size) {
     print_exec(data);
@@ -258,6 +276,15 @@ static void handle_command(struct bpf_object *obj, const char *line) {
             print_ack("untrust", true);
         } else {
             print_ack("untrust", false);
+        }
+    } else if (strncmp(line, "protect ", 8) == 0) {
+        char *end;
+        unsigned long pid = strtoul(line + 8, &end, 10);
+        if (end != line + 8 && *end == '\0' && pid > 1
+                && update_protected(obj, (uint32_t)pid, true) == 0) {
+            print_ack("protect", true);
+        } else {
+            print_ack("protect", false);
         }
     } else if (strcmp(line, "quit") == 0) {
         print_ack("quit", true);

@@ -30,6 +30,7 @@ os.environ.update({
     "SENTINEL_ADMIN_PASSWORD": "test-admin-pw",
     "SENTINEL_DB_PATH": os.path.join(_tmp, "sentinel.db"),
     "SENTINEL_DB": os.path.join(_tmp, "lineage_db.json"),
+    "SENTINEL_AGENT_DB": os.path.join(_tmp, "agent_state.json"),
     "SENTINEL_CONFIG": str(REPO / "config" / "rules.yaml"),
 })
 

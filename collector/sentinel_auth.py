@@ -22,7 +22,7 @@ import os
 import secrets
 import sqlite3
 import time
-from functools import wraps
+from contextlib import closing
 
 # ─── Paths ───
 def _default_db_path():
@@ -102,29 +102,57 @@ def db():
         _DB_READY = True
     conn = sqlite3.connect(_DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 
 def meta_get(key, default=None):
-    row = db().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    return row["value"] if row else default
+    with closing(db()) as c:
+        row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
 
 
 def meta_set(key, value):
-    c = db()
-    c.execute("INSERT INTO meta(key,value) VALUES(?,?) "
-              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
-    c.commit()
-    c.close()
+    with closing(db()) as c:
+        c.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+        c.commit()
 
 
 def audit(actor, action, detail=""):
-    c = db()
-    c.execute("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)",
-              (time.time(), actor, action, str(detail)[:2000]))
-    c.commit()
-    c.close()
+    with closing(db()) as c:
+        c.execute("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)",
+                  (time.time(), actor, action, str(detail)[:2000]))
+        c.commit()
+
+
+def prune_events(retention_seconds: float) -> int:
+    """Delete persisted events older than the retention window; return rows removed."""
+    cutoff = time.time() - max(0.0, float(retention_seconds))
+    try:
+        with closing(db()) as c:
+            cur = c.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+            c.commit()
+            return cur.rowcount or 0
+    except sqlite3.Error:
+        return 0
+
+
+def prune_auxiliary(retention_seconds: float) -> None:
+    """Bound small operational tables and checkpoint the WAL."""
+    cutoff = time.time() - max(0.0, float(retention_seconds))
+    try:
+        with closing(db()) as c:
+            c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (time.time(),))
+            c.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))
+            c.commit()
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
 
 
 # ─── Passwords (scrypt — stdlib, no deps) ───
@@ -135,6 +163,7 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 128 * 1024 * 1024
 MIN_PASSWORD_LEN = 12
+MAX_PASSWORD_LEN = 256
 _LEGACY_N = 2 ** 14
 _dummy_hash = None
 
@@ -201,17 +230,21 @@ def ensure_user(username: str, password: str, reset: bool = False):
         raise ValueError("username is required")
     if len(password or "") < MIN_PASSWORD_LEN:
         raise ValueError(f"password must be at least {MIN_PASSWORD_LEN} characters")
-    c = db()
-    if reset:
-        c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
-                  "ON CONFLICT(username) DO UPDATE SET pw_hash=excluded.pw_hash",
-                  (username, hash_password(password), time.time()))
-    else:
-        c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
-                  "ON CONFLICT(username) DO NOTHING",
-                  (username, hash_password(password), time.time()))
-    c.commit()
-    c.close()
+    if len(password) > MAX_PASSWORD_LEN:
+        raise ValueError(f"password must be at most {MAX_PASSWORD_LEN} characters")
+    with closing(db()) as c:
+        if not reset and c.execute(
+                "SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            return
+        if reset:
+            c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
+                      "ON CONFLICT(username) DO UPDATE SET pw_hash=excluded.pw_hash",
+                      (username, hash_password(password), time.time()))
+        else:
+            c.execute("INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?) "
+                      "ON CONFLICT(username) DO NOTHING",
+                      (username, hash_password(password), time.time()))
+        c.commit()
 
 
 def check_user(username: str, password: str) -> bool:
@@ -219,19 +252,23 @@ def check_user(username: str, password: str) -> bool:
 
     A good login with an outdated hash is rehashed with current parameters.
     """
-    row = db().execute("SELECT pw_hash FROM users WHERE username=?",
-                       (username,)).fetchone()
+    if not isinstance(username, str) or not isinstance(password, str) \
+            or len(username) > 128 or len(password) > MAX_PASSWORD_LEN:
+        verify_password("", _timing_dummy())
+        return False
+    with closing(db()) as c:
+        row = c.execute("SELECT pw_hash FROM users WHERE username=?",
+                        (username,)).fetchone()
     if row is None:
         verify_password(password or "", _timing_dummy())
         return False
     ok = verify_password(password or "", row["pw_hash"])
     if ok and needs_rehash(row["pw_hash"]):
         try:
-            c = db()
-            c.execute("UPDATE users SET pw_hash=? WHERE username=?",
-                      (hash_password(password), username))
-            c.commit()
-            c.close()
+            with closing(db()) as c:
+                c.execute("UPDATE users SET pw_hash=? WHERE username=?",
+                          (hash_password(password), username))
+                c.commit()
         except sqlite3.Error:
             pass
     return ok
@@ -270,20 +307,22 @@ def _unb64(text: str) -> bytes:
 
 
 def session_create(subject: str = "admin", ttl: int = SESSION_TTL,
-                   idle_ttl: int = SESSION_IDLE_TTL) -> str:
+                   idle_ttl: int = SESSION_IDLE_TTL, jti: str = None) -> str:
     now = int(time.time())
+    nonce = jti or secrets.token_hex(16)
     body = (
         f"v2.{now}.{now + ttl}.{idle_ttl}."
-        f"{secrets.token_hex(16)}.{_b64((subject or 'admin').encode())}"
+        f"{nonce}.{_b64((subject or 'admin').encode())}"
     )
     return f"{body}.{_sign(body)}"
 
 
 def _is_revoked(jti: str) -> bool:
     try:
-        return db().execute(
-            "SELECT 1 FROM revoked_sessions WHERE jti=?", (jti,)
-        ).fetchone() is not None
+        with closing(db()) as c:
+            return c.execute(
+                "SELECT 1 FROM revoked_sessions WHERE jti=?", (jti,)
+            ).fetchone() is not None
     except sqlite3.Error:
         return False
 
@@ -342,12 +381,11 @@ def revoke_session(token: str) -> bool:
     if _is_revoked(claims["jti"]):
         return False
     try:
-        c = db()
-        c.execute("INSERT OR REPLACE INTO revoked_sessions(jti, exp) VALUES(?,?)",
-                  (claims["jti"], claims["exp"]))
-        c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (time.time(),))
-        c.commit()
-        c.close()
+        with closing(db()) as c:
+            c.execute("INSERT OR REPLACE INTO revoked_sessions(jti, exp) VALUES(?,?)",
+                      (claims["jti"], claims["exp"]))
+            c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (time.time(),))
+            c.commit()
         return True
     except sqlite3.Error:
         return False
@@ -360,16 +398,32 @@ def session_refresh(token: str):
         return None
     if time.time() - claims["iat"] < SESSION_REFRESH_AFTER:
         return token
-    return session_create(claims.get("sub") or "admin")
+    # Keep the original absolute expiry; only the idle clock slides.
+    remaining = int(claims["exp"] - time.time())
+    if remaining <= 0:
+        return None
+    return session_create(claims.get("sub") or "admin", ttl=remaining,
+                          jti=claims.get("jti"))
 
 
 def csrf_for(token: str) -> str:
     """CSRF token derived from the session — no server-side storage."""
-    return hmac.new(_secret(), f"csrf:{token}".encode(), hashlib.sha256).hexdigest()
+    # Derive from the stable session id (jti), not the rotating token string, so
+    # a sliding refresh does not invalidate the CSRF token held by the page.
+    parts = (token or "").split(".")
+    basis = parts[4] if len(parts) == 7 and parts[0] == "v2" else token
+    return hmac.new(_secret(), f"csrf:{basis}".encode(), hashlib.sha256).hexdigest()
 
 
 def csrf_verify(session_token: str, provided: str) -> bool:
-    return bool(session_token) and hmac.compare_digest(csrf_for(session_token), provided or "")
+    if not session_token:
+        return False
+    provided = provided or ""
+    if hmac.compare_digest(csrf_for(session_token), provided):
+        return True
+    # Accept the pre-upgrade full-token derivation for an existing session.
+    legacy = hmac.new(_secret(), f"csrf:{session_token}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(legacy, provided)
 
 
 # ─── Login rate-limit (per-IP and per-username) ──
@@ -439,31 +493,31 @@ def login_attempts(ip: str, username: str = None):
     fails, until = _load_fail(ip)
     if until and now < until:
         return False, max(1, int(until - now))
-    if fails >= 5 and not until:
-        # the 5th failure starts the lockout; after it expires one attempt is
-        # allowed and the next failure doubles the wait
-        wait = _lockout_seconds(fails)
-        _save_fail(ip, fails, now + wait)
-        return False, wait
+    if until:
+        # Lockout elapsed: allow one attempt, keep the failure count so the
+        # next failure doubles the wait.
+        _save_fail(ip, fails, 0)
 
     if username:
         u_fails, u_until = _load_user_fail(username)
         if u_until and now < u_until:
             return False, max(1, int(u_until - now))
-        if u_fails >= 5 and not u_until:
-            wait = _lockout_seconds(u_fails)
-            _save_user_fail(username, u_fails, now + wait)
-            return False, wait
+        if u_until:
+            _save_user_fail(username, u_fails, 0)
 
     return True, 0
 
 
 def login_fail(ip: str, username: str = None):
-    fails, until = _load_fail(ip)
-    _save_fail(ip, fails + 1, until)
+    now = time.time()
+    fails, _until = _load_fail(ip)
+    fails += 1
+    _save_fail(ip, fails, now + _lockout_seconds(fails) if fails >= 5 else 0)
     if username:
-        u_fails, u_until = _load_user_fail(username)
-        _save_user_fail(username, u_fails + 1, u_until)
+        u_fails, _u_until = _load_user_fail(username)
+        u_fails += 1
+        _save_user_fail(username, u_fails,
+                        now + _lockout_seconds(u_fails) if u_fails >= 5 else 0)
 
 
 def login_reset(ip: str, username: str = None):
@@ -474,31 +528,49 @@ def login_reset(ip: str, username: str = None):
 def allowlist_add(tier: str, value: str, label: str = "", actor: str = "admin") -> bool:
     if tier not in ("hash", "publisher", "lineage"):
         raise ValueError("tier must be hash|publisher|lineage")
-    c = db()
-    c.execute("INSERT INTO allowlist(tier,value,label,added_at,added_by) VALUES(?,?,?,?,?) "
-              "ON CONFLICT(tier,value) DO UPDATE SET label=excluded.label",
-              (tier, value.lower() if tier == "hash" else value, label, time.time(), actor))
-    c.commit()
-    c.close()
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("value is required")
+    value = value.strip()
+    if tier == "hash":
+        value = value.lower()
+        if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("hash must be a 64-character sha256 hex digest")
+    elif tier == "lineage":
+        raw = value[2:] if value.lower().startswith("0x") else value
+        if not raw or len(raw) > 16 or any(c not in "0123456789abcdefABCDEF" for c in raw):
+            raise ValueError("lineage must be a hex lineage id")
+    elif len(value) > 128:
+        raise ValueError("publisher value is too long")
+    if len(label) > 200:
+        raise ValueError("label is too long")
+    with closing(db()) as c:
+        c.execute("INSERT INTO allowlist(tier,value,label,added_at,added_by) VALUES(?,?,?,?,?) "
+                  "ON CONFLICT(tier,value) DO UPDATE SET label=excluded.label",
+                  (tier, value, label, time.time(), actor))
+        c.commit()
     audit(actor, "allowlist.add", f"{tier}:{value[:24]}")
 
 
 def allowlist_remove(tier: str, value: str, actor: str = "admin"):
-    c = db()
-    c.execute("DELETE FROM allowlist WHERE tier=? AND value=?",
-              (tier, value.lower() if tier == "hash" else value))
-    c.commit()
-    c.close()
+    with closing(db()) as c:
+        c.execute("DELETE FROM allowlist WHERE tier=? AND value=?",
+                  (tier, value.lower() if tier == "hash" else value))
+        c.commit()
     audit(actor, "allowlist.remove", f"{tier}:{value[:24]}")
 
 
 def allowlist_all() -> list:
-    return [dict(r) for r in db().execute(
-        "SELECT tier,value,label,added_at,added_by FROM allowlist ORDER BY tier,value").fetchall()]
+    with closing(db()) as c:
+        return [dict(r) for r in c.execute(
+            "SELECT tier,value,label,added_at,added_by FROM allowlist "
+            "ORDER BY tier,value").fetchall()]
 
 
 def allowlist_secret() -> bytes:
     """Key used to sign the allowlist blob. From env or /etc/sentinel."""
+    env_key = os.getenv("SENTINEL_ALLOWLIST_KEY")
+    if env_key:
+        return env_key.encode()
     path = os.getenv("SENTINEL_ALLOWLIST_KEY_FILE",
                      os.path.join(os.path.dirname(os.path.abspath(__file__)), "allowlist.key"))
     try:
@@ -508,10 +580,7 @@ def allowlist_secret() -> bytes:
             return key.encode()
     except OSError:
         pass
-    env_key = os.getenv("SENTINEL_ALLOWLIST_KEY")
-    if not env_key:
-        raise RuntimeError("SENTINEL_ALLOWLIST_KEY must be set in environment")
-    return env_key.encode()
+    raise RuntimeError("SENTINEL_ALLOWLIST_KEY must be set in environment")
 
 
 def allowlist_sign(blob: dict) -> str:
@@ -521,5 +590,4 @@ def allowlist_sign(blob: dict) -> str:
 
 
 def allowlist_verify(blob: dict, signature: str) -> bool:
-    body = json.dumps(blob, sort_keys=True, separators=(",", ":")).encode()
     return hmac.compare_digest(allowlist_sign(blob), signature or "")

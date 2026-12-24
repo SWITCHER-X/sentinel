@@ -1,13 +1,14 @@
 # SENTINEL
 
-**Self-hosted eBPF endpoint detection and response for Linux.** It watches every
-process, connection and sensitive file access on your machine, follows each one
-back through its process lineage, and can kill a whole tree when a rule fires.
+**Self-hosted eBPF endpoint detection and response for Linux servers.** It watches
+process executions, outbound connections and sensitive file access, follows each
+one back through its process lineage, and can stop an offending subtree when a
+rule fires.
 
 No cloud account. No agent binary to trust. One install, one host, one console.
 
 ```
-status: alpha · tests: 117 passing · platform: Linux (x86_64/arm64) · license: see LICENSE
+status: alpha · platform: Linux (x86_64/arm64) · license: see LICENSE
 ```
 
 ---
@@ -16,13 +17,19 @@ status: alpha · tests: 117 passing · platform: Linux (x86_64/arm64) · license
 
 | It watches | It shows | You can |
 |---|---|---|
-| process executions and their full ancestry | a live event feed with a lineage id on every event | keep it observing (learn) or enforce (kill) |
-| outbound connections | the process tree behind any alert | block or trust a lineage from the console |
-| sensitive file access (`/etc/shadow`, SSH keys, …) | MITRE technique, rule, pid, argv on demand | export evidence, audit actions |
+| process executions and their ancestry | a live event feed with a lineage id on every event | stay in **learn** mode, or opt into **enforce** |
+| outbound connections (excluding localhost) | the process tree behind any alert | block or trust a lineage subtree from the console |
+| sensitive file access (`/etc/shadow`, SSH keys, FIM paths) | MITRE technique, rule, pid, argv on demand | unblock/untrust, export evidence, audit actions |
 | loader/kernel tampering | whether the sensor is healthy (and why not) | update in place without downtime |
 
 The console is designed for **triage**: scan the feed, spot the one event that
 matters, open it, act. It is not a dashboard of gauges.
+
+**Server-safe defaults.** SENTINEL starts in **learn** mode: rules are evaluated
+and logged, but nothing is killed or blocked until an operator switches to
+enforce. Even in enforce, `KILL` matches stop the offending process's lineage
+subtree — not the web server master that launched it. The agent and PID 1 are
+protected, and a block can always be lifted with Unblock.
 
 ```mermaid
 flowchart LR
@@ -30,9 +37,9 @@ flowchart LR
     A -->|lineage + rule match| H[hub]
     H -->|SQLite| D[(state)]
     H -->|SSE| U[console]
-    U -->|block / trust / mode| H
-    H -->|commands| A
-    A -->|SIGKILL| K
+    U -->|block / unblock / trust / mode| H
+    H -->|signed commands| A
+    A -->|SIGKILL subtree| K
 ```
 
 ## Quick start
@@ -43,9 +50,10 @@ cd sentinel
 sudo ./install.sh
 ```
 
-The installer prints the dashboard URL and **generates an admin password once**.
-It enables both services at boot, verifies the stack, and tells you exactly what
-is broken if something is.
+The installer checks the host, builds the CO-RE object and libbpf loader,
+installs `/opt/sentinel`, `/etc/sentinel` and `/var/lib/sentinel`, starts and
+enables the hub and agent services, generates the secrets **once**, and verifies
+the stack.
 
 ```bash
 # when it is done
@@ -54,23 +62,25 @@ xdg-open http://127.0.0.1:5000     # log in as admin
 
 > Requires Linux with BTF (`/sys/kernel/btf/vmlinux`, any mainline/distro kernel
 > since 5.4) and a mounted tracefs. The installer checks both and mounts tracefs
-> when it is missing.
+> when it is missing. BPF LSM is optional; without it the tracepoint kill-switch
+> still works, but the LSM defense-in-depth hooks do not attach.
 
 ---
 
 ## A 60-second tour
 
-1. **Feed.** Each row is one event: time · severity · process · context. Click a
-   row to select it; press `I` for the investigation view (rule, pid, lineage,
-   graph).
-2. **Lineages.** Every event belongs to a lineage (one login/root process tree).
-   The rail lists them with a state: `stable`, `monitoring`, `N threats`,
-   `trusted`, `blocked`. Right-click one for operations.
+1. **Feed.** Each row is one event: time · severity · process · summary · host.
+   Click a row to select it; press `I` for the investigation view (rule, pid,
+   lineage, graph). The feed header shows the current columns.
+2. **Lineages.** Every event belongs to a lineage (one process subtree). The rail
+   lists them with a state: `stable`, `monitoring`, `N threats`, `trusted`,
+   `blocked`. Right-click one for operations.
 3. **Inspector.** Open a lineage to see its process tree, its events, the MITRE
    techniques involved, and the actions you can take.
-4. **Learn / enforce.** The pill in the header is the kill switch. In *learn*
-   mode everything is logged and nothing is killed; switch to *enforce* when you
-   trust the rules and the allowlist.
+4. **Learn / enforce.** The header pill shows the active mode. In *learn* mode
+   everything is logged and nothing is killed; switch to *enforce* only when you
+   trust the rules and learn-mode results. Switching to enforce asks for
+   confirmation.
 5. **Troubleshooter.** If the feed is empty, the console diagnoses the ingest
    path itself (agent unit, telemetry age, BTF, tracefs, LSM, key, DB) and gives
    you the fix. No `journalctl` archaeology required.
@@ -89,44 +99,47 @@ xdg-open http://127.0.0.1:5000     # log in as admin
 | `E` | export visible events as JSON |
 | `Ctrl+B` | collapse the lineage rail |
 | `Ctrl+T` | light / dark theme |
-| `Esc` | close palette / inspector |
+| `Esc` | close palette / inspector / menu / mobile rail |
 
 </details>
 
 ## Lineages, states and operations
 
-A **lineage** is the ancestry tree of one process: the parent chain, every child
-it spawns, and everything that happens under it. SENTINEL keys detections on the
-lineage, not just the pid, so blocking it stops the whole tree — including
+A **lineage** is the ancestry of a process: the parent chain, every child it
+spawns, and everything that happens under it. SENTINEL keys detections on the
+lineage, not just the pid, so enforcement stops the offending subtree — including
 children spawned after the decision.
 
 | State | Meaning |
 |---|---|
 | `monitoring` | seen, no threat, younger than the stability window |
-| `stable` | seen, no threat, alive longer than the stability window (10 min) |
-| `N threats` | at least one rule matched inside this tree |
-| `trusted` | you allowlisted it; alerts are suppressed, nothing is killed |
-| `blocked` | you (or a KILL rule) stopped it; the kernel keeps refusing it |
+| `stable` | seen, no threat, older than the stability window (10 min) |
+| `N threats` | at least one rule matched inside this subtree |
+| `trusted` | operator allowlisted it; alerts are suppressed, nothing is killed |
+| `blocked` | operator (or a rule in enforce mode) stopped it; the kernel keeps refusing its execs |
 
-Operations available on a lineage, from the inspector or right-click menu:
+Operations on a lineage, from the inspector, context menu or command palette:
 
-- **Block** — record the intent in the hub, push it to the agent, SIGKILL the
-  tree. Blocked lineages stay blocked across restarts.
-- **Trust** — suppress future alerts for this lineage and its binary; use it for
-  noisy-but-benign tooling (backups, monitoring agents).
+- **Block** — record the intent in the hub, push it to the agent, and in
+  **enforce** mode SIGKILL the subtree and block future execs. In learn mode the
+  block is recorded and takes effect when enforce mode is enabled. Blocked
+  lineages stay blocked across restarts.
+- **Unblock** — lift an operator block (and its subtree). Always available.
+- **Trust** — suppress alerts for this lineage subtree; it also clears an
+  existing block. **Untrust** removes the trust.
 - **Focus / open** — inspect without changing state.
 - **Export** — JSON evidence of everything currently filtered.
 
 All admin actions are audited (`audit` table) with the operator and time.
 
 <details>
-<summary><b>Why a tree and not just a pid?</b></summary>
+<summary><b>Why a subtree and not just a pid?</b></summary>
 
 A single suspicious pid is easy to miss and easy to fake. The lineage ties the
-event to the process that started it (web server → shell → downloader → payload),
-so a rule match anywhere in the tree can be answered by killing the root, and an
-operator can see *why* something ran. It also lets the agent block a lineage
-once and have the kernel enforce it for every future child.
+event to the process subtree that started it, so a rule match can be answered by
+stopping that subtree without taking down the parent service. An operator can
+also see *why* something ran. Blocking is reversible, and the agent protects
+PID 1, its own PID and configured comms.
 </details>
 
 ## Install
@@ -134,15 +147,14 @@ once and have the kernel enforce it for every future child.
 <details>
 <summary><b>What the installer does</b></summary>
 
-1. Checks the host (Python ≥3.10, disk, port, kernel features) and prints a
-   progress bar per step.
-2. Builds the CO-RE object and libbpf loader (clang/lld, ccache when present).
-3. Installs `/opt/sentinel`, config in `/etc/sentinel`, state in
-   `/var/lib/sentinel`.
-4. Creates and starts `sentinel-hub` and `sentinel-agent`, **enabled at boot**,
-   and verifies both are up.
-5. Generates the secrets and the admin password (printed once, mode `600`).
-6. Runs 15 checks, including the dashboard, the API and the update path.
+1. Checks the host (Python ≥3.10, disk, port, kernel features) and prints progress.
+2. Builds the CO-RE object and libbpf loader (clang/lld, libbpf headers).
+3. Installs `/opt/sentinel`, config in `/etc/sentinel`, state in `/var/lib/sentinel`.
+4. Creates and starts `sentinel-hub` and `sentinel-agent`, enabled at boot, and
+   verifies both are up.
+5. Generates secrets and the admin password (printed once, mode `600`).
+6. Runs install checks including the dashboard, API and update path.
+7. Installs the `sentinelctl` administration command.
 
 Re-running is safe: it preserves credentials, config and data.
 </details>
@@ -157,12 +169,12 @@ pip install -r requirements.txt
 export SENTINEL_DB_PATH=/var/lib/sentinel/sentinel.db
 export SENTINEL_AGENT_KEY=... SENTINEL_SESSION_SECRET=... SENTINEL_ALLOWLIST_KEY=...
 export SENTINEL_ADMIN_PASSWORD=... SENTINEL_CONFIG=./config/rules.yaml
-python3 collector/sentinel_hub_lineage.py        # hub
+python3 collector/sentinel_hub_lineage.py        # hub (dev server)
 sudo python3 agent/sentinel_lineage_agent.py     # agent (needs root + tracefs)
 ```
 
 The hub binds `127.0.0.1:5000` by default. Uninstall with
-`sudo ./uninstall.sh`.
+`sudo ./uninstall.sh` (`--purge` also removes config, state and the service user).
 </details>
 
 ## Detection
@@ -170,16 +182,25 @@ The hub binds `127.0.0.1:5000` by default. Uninstall with
 <details>
 <summary><b>Rules, learn/enforce, allowlist</b></summary>
 
-Rules live in `config/rules.yaml` (92 built-in rules, T1xxx–T17xxx):
-exec matching, network rules, file-integrity checks and anomaly rules. Each has
-`id`, `name`, `pattern`, `action`, `severity`, `mitre`, `tags`, `flags`.
+Rules live in `config/rules.yaml` (69 built-in rules; 10 KILL, 59 ALERT). Each has
+`id`, `name`, `pattern`, optional `binary_pattern`, `action`, `severity`, `mitre`,
+`tags`, `flags`.
 
-- `KILL` rules stop the tree; `ALERT` rules only record.
+- `KILL` rules stop the offending subtree; `ALERT` rules only record. `BLOCK` and
+  `QUARANTINE` exist in the engine but the shipped pack uses only KILL/ALERT.
 - **Learn mode** downgrades every action to logging (tagged `learn-mode`).
-- **Allowlist**: signed list distributed to agents; trusted binaries and trusted
-  lineages skip alerting.
-- Add a rule, validate it with `python3 tools/validate_rules.py`, restart the
-  agent.
+- **Allowlist**: signed list distributed to agents; trusted binaries are exempt
+  from identity (binary-name) rules only — command-line behaviour rules still
+  apply (attackers abuse trusted tools too).
+- **Trusted lineages** suppress alerts entirely for that subtree (reversible
+  with Untrust).
+- FIM rules (16001–16008) trigger on writes to sensitive paths and are
+  ALERT-only; `/etc/shadow` modification no longer kills a legitimate
+  `passwd`/`chpasswd` process.
+- The default geo `BLOCK` list is empty. Geo policy is a tagging/alerting aid,
+  not an enforced network block.
+- Add a rule, validate it with `python3 tools/validate_rules.py config/rules.yaml`,
+  then restart the agent. The hub rejects invalid rule documents without writing.
 
 Detection is only half the loop: the console tells you which rule fired, on
 which lineage, with which arguments, so the rule can be tuned instead of
@@ -191,8 +212,12 @@ silenced.
 
 - No Windows/macOS agent, no network-wide correlation, no managed cloud.
 - No kernel-module signature scanning; it observes behavior, not files at rest.
-- Rules are heuristic (regex over cmdline, event types); they will need tuning
-  for your host. That is what learn mode and trust are for.
+- No network payload/DNS inspection: network rules are not shipped; the wire
+  events (connect + geo tagging) are for triage.
+- Sensitive-file monitoring is an absolute-path prefix filter on `openat`/
+  `openat2`; relative paths and files renamed after open can be missed.
+- Rules are heuristic; tune them for your host with learn mode, trust and the
+  rule pack.
 - The agent runs as root with `CAP_SYS_ADMIN`/`CAP_BPF` because eBPF requires
   it; see [docs/SECURITY.md](docs/SECURITY.md).
 </details>
@@ -212,7 +237,7 @@ with a copyable fix. It covers:
 | telemetry stopped | look at the last agent lines (crash loop, key, network) |
 | missing BTF | boot a kernel with `CONFIG_DEBUG_INFO_BTF=y` |
 | **tracefs not mounted** | `sudo mount -t tracefs tracefs /sys/kernel/tracing` |
-| BPF LSM not active | boot with `lsm=...,bpf` (enforcement degraded otherwise) |
+| BPF LSM not active | boot with `lsm=...,bpf` (LSM hooks disabled; tracepoint kill-switch still works) |
 | state DB not writable | `sudo chown -R sentinel:sentinel /var/lib/sentinel` |
 
 The same diagnosis is available from the palette (*Run troubleshooting
@@ -234,10 +259,11 @@ It switches to enforce, runs a process matching a KILL rule, asserts it dies by
 <details>
 <summary><b>Update in place</b></summary>
 
-From the console: `Ctrl+K` → *Install updates from git*. The updater fetches,
-builds into a staging copy, boots it on a spare port, gates on `/health`, then
-swaps and reloads gunicorn — the old version keeps serving until the new one
-answers.
+From the console: the **Update** footer button or `Ctrl+K` → *Install updates
+from git*. The updater fetches, builds into a staging copy, boots it on a spare
+port, gates on `/health`, snapshots the previous release, then swaps and reloads
+gunicorn. A failed cutover rolls back to the previous release. The old version
+keeps serving until the new one answers.
 
 ```bash
 cat /var/lib/sentinel/update.json        # state + step
@@ -245,8 +271,8 @@ sudo journalctl -u sentinel-update -f    # live log
 ```
 
 Manual: `git pull && sudo ./install.sh`. The updater ref is
-`SENTINEL_UPDATE_REF`; pin it to a tag in production (see
-[docs/SECURITY.md](docs/SECURITY.md)).
+`SENTINEL_UPDATE_REF`; pin it to a signed tag in production and set
+`SENTINEL_UPDATE_VERIFY=1` (see [docs/SECURITY.md](docs/SECURITY.md)).
 </details>
 
 ## Security model
@@ -256,16 +282,23 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 
 - Agent authenticates with `X-Sentinel-Key` (constant-time compare); the key
   alone cannot change policy.
-- Browser sessions are HMAC-signed (absolute + idle expiry, sliding refresh),
-  revoked server-side on logout; admin writes need a CSRF token.
+- Browser sessions are HMAC-signed (absolute + idle expiry, sliding refresh that
+  preserves the absolute cap), revoked server-side on logout; admin writes need a
+  CSRF token that stays valid across a sliding refresh.
 - Passwords: scrypt (N=2^15, r=8, p=1) with parameters stored per hash and an
   upgrade path for legacy hashes.
-- Login: exponential lockout per IP, constant-cost unknown-user path.
+- Login: exponential lockout per IP and username, constant-cost unknown-user path.
 - TLS: the hub speaks HTTP and binds localhost by default. Put it behind a
   reverse proxy with TLS before exposing it to a network; see
-  [docs/SECURITY.md](docs/SECURITY.md).
+  [docs/SECURITY.md](docs/SECURITY.md). The console sends CSP, frame, nosniff and
+  referrer security headers.
+- Agent kernel protection: a dedicated `protected_pids` map shields the agent
+  process from signals (PID 1/systemd may still stop the service). Trusting a
+  common binary (bash, python3) does **not** make its processes unkillable.
 - The self-updater runs as root and fetches git. Pin to a release tag and verify
-  tags/commits with `SENTINEL_UPDATE_VERIFY` before enabling it in production.
+  tags/commits with `SENTINEL_UPDATE_VERIFY=1` before enabling it in production.
+- Telemetry ingest is batched and rate-limited; persisted events and in-memory
+  trees are pruned by retention settings.
 </details>
 
 ## Configuration
@@ -273,12 +306,13 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 <details>
 <summary><b>Environment variables</b></summary>
 
-`/etc/sentinel/sentinel.env` (root, mode 600):
+`/etc/sentinel/sentinel.env` (root, mode 600). New installs get safe defaults.
 
 | Variable | Purpose |
 |---|---|
 | `SENTINEL_PORT` | hub port (default 5000) |
 | `SENTINEL_BIND` | bind address (default 127.0.0.1) |
+| `SENTINEL_DEFAULT_MODE` | initial mode for a fresh DB: `learn` (default) or `enforce` |
 | `SENTINEL_DB_PATH` | SQLite state (default `/var/lib/sentinel/sentinel.db`) |
 | `SENTINEL_CONFIG` | rules file |
 | `SENTINEL_COLLECTOR_URL` | agent → hub telemetry URL |
@@ -289,8 +323,24 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 | `SENTINEL_UPDATE_REF` | git ref the updater tracks (pin to a tag) |
 | `SENTINEL_UPDATE_REPO` | git remote for updates |
 | `SENTINEL_UPDATE_PORT` | spare port used to verify staged builds |
-| `SENTINEL_TRUST_PROXY` | set `1` behind a reverse proxy so lockout keys on `X-Forwarded-For` |
 | `SENTINEL_UPDATE_VERIFY` | `1` = require a valid git tag/commit signature before the staged build runs |
+| `SENTINEL_TRUST_PROXY` | set `1` behind a reverse proxy so lockout keys on `X-Forwarded-For` |
+| `SENTINEL_SESSION_COOKIE_SECURE` | `1` when served over HTTPS |
+| `SENTINEL_WORKERS` | gunicorn workers (keep 1 unless `SENTINEL_REDIS_URL` is set) |
+| `SENTINEL_THREADS` | gunicorn threads (default 8) |
+| `SENTINEL_REDIS_URL` | shared state across workers / hosts |
+| `SENTINEL_TELEMETRY_RATE` | max telemetry events per minute (default 60000) |
+| `SENTINEL_STREAM_BACKLOG` | max SSE replay per client (default 1000) |
+| `SENTINEL_STREAM_KEEPALIVE` | SSE keepalive seconds (default 15) |
+| `SENTINEL_STREAM_MAX_CLIENTS` | concurrent SSE clients per process (default 4) |
+| `SENTINEL_LINEAGE_SAVE_INTERVAL` | seconds between lineage snapshot saves (default 5) |
+| `SENTINEL_LINEAGE_RETENTION_HOURS` | drop idle in-memory trees after N hours (default 24) |
+| `SENTINEL_LINEAGE_MEMORY_MAX` | max in-memory lineage trees (default 5000) |
+| `SENTINEL_EVENT_RETENTION_DAYS` | delete persisted events/audit older than N days (default 14) |
+| `SENTINEL_MAINTENANCE_INTERVAL` | seconds between prune/checkpoint runs (default 300) |
+| `SENTINEL_NODE_ID` | host label shown in the console (defaults to hostname) |
+| `SENTINEL_DRY_RUN` | agent logs what it would kill/block, never signals or touches maps |
+| `SENTINEL_PROTECTED_COMMS` | comma-separated comms never killed (PID 1, agent, parent always protected) |
 </details>
 
 ## API
@@ -302,38 +352,47 @@ Manual: `git pull && sudo ./install.sh`. The updater ref is
 |---|---|---|
 | POST | `/api/v1/login` | session cookie + CSRF |
 | POST | `/api/v1/logout` | revoke session |
-| GET | `/api/v1/stats` | aggregate counters |
+| GET | `/api/v1/stats` | aggregate counters (open read-only monitoring) |
 | GET | `/api/v1/lineage` | lineage trees |
 | GET | `/api/v1/telemetry` | recent events |
-| POST | `/api/v1/telemetry` | agent ingest (`X-Sentinel-Key`) |
-| GET | `/api/v1/diagnostics` | ingest-path diagnosis |
-| POST | `/api/v1/lineage/<id>/block` | block lineage (session + CSRF) |
-| POST | `/api/v1/lineage/<id>/trust` | trust lineage |
-| GET/POST | `/api/v1/mode` | good learn/enforce |
+| POST | `/api/v1/telemetry` | agent ingest (`X-Sentinel-Key`); one object or a JSON list (max 500) |
+| GET | `/api/v1/diagnostics` | ingest-path diagnosis (session) |
+| POST | `/api/v1/lineage/<id>/block` | block lineage subtree (session + CSRF) |
+| POST | `/api/v1/lineage/<id>/unblock` | lift a block (reversible) |
+| POST | `/api/v1/lineage/<id>/trust` | trust lineage subtree (also clears a block) |
+| POST | `/api/v1/lineage/<id>/untrust` | remove trust |
+| GET/POST | `/api/v1/mode` | learn/enforce mode (POST needs session + CSRF) |
 | GET/POST | `/api/v1/system/update` | update status / start staged update |
+| GET | `/api/v1/stream` | SSE live feed (session) |
 | GET | `/health` | liveness for the staged cutover |
+| GET | `/metrics` | Prometheus metrics (session or agent key) |
 </details>
 
 ## Development
 
 ```bash
-python3 -m pytest tests -q          # 117 tests
-python3 tools/validate_rules.py     # rules schema + regex safety
-node --check collector/dashboard.js # console module
+python3 -m pytest tests -q                    # full test suite
+python3 tools/validate_rules.py config/rules.yaml --strict
+node --check collector/dashboard.js
 bash -n install.sh
+make build-core build-loader                  # eBPF object + loader
+make kernel-test                              # root + BTF + tracefs
 ```
 
 Design decisions for the console live in [DESIGN.md](DESIGN.md); product context
-in [PRODUCT.md](PRODUCT.md); operations and security notes in
-[docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/SECURITY.md](docs/SECURITY.md).
+in [PRODUCT.md](PRODUCT.md); architecture, operations and security notes in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+[docs/OPERATIONS.md](docs/OPERATIONS.md) and
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## Status
 
-Alpha, and honest about it: enforcement depends on your kernel's BTF/LSM/tracefs,
-rules need tuning per host, and the updater's trust model assumes you pin a
-release tag. The pieces that make it usable — learn mode, trust lists,
-diagnostics, staged updates, a calm console — are there so alpha is not another
-word for "sharp edges everywhere".
+Alpha, and honest about it: enforcement depends on your kernel's BTF/tracefs
+(and LSM for the defense-in-depth hooks), rules need tuning per host, and the
+updater's trust model assumes you pin a signed release tag. The pieces that make
+it usable — learn-by-default, trust/untrust, diagnostics, staged updates,
+graceful rollback, a calm console — are there so alpha is not another word for
+"sharp edges everywhere".
 
 ## License
 

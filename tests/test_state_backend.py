@@ -13,9 +13,9 @@ The SAME contract suite runs against every backend so they cannot drift:
 Run: python3 tests/test_state_backend.py
      SENTINEL_TEST_REDIS_URL=redis://127.0.0.1:6379/0 python3 tests/test_state_backend.py
 """
-import json
 import os
 import sys
+import threading
 import time
 import types
 import unittest
@@ -169,7 +169,7 @@ class StateBackendContract:
 
     # ── mode ──
     def test_mode_default_and_set(self):
-        self.assertEqual(self.backend.get_mode(), "enforce")
+        self.assertEqual(self.backend.get_mode(), "learn")
         self.backend.set_mode("learn")
         self.assertEqual(self.backend.get_mode(), "learn")
         self.backend.set_mode("enforce")
@@ -200,6 +200,16 @@ class StateBackendContract:
         self.assertIn(lid, trees)
         self.assertEqual(trees[lid]["threat_count"], 1)
         self.assertIn("42", trees[lid]["nodes"])
+
+    def test_prune_lineage_trees_honors_cutoff_and_keep(self):
+        old, keep = 0x1111, 0x2222
+        self.backend.update_lineage_tree(old, lambda t: t.__setitem__("last_seen", time.time() - 3600))
+        self.backend.update_lineage_tree(keep, lambda t: t.__setitem__("last_seen", time.time() - 3600))
+        removed = self.backend.prune_lineage_trees(time.time() - 60, 10, {keep})
+        trees = self.backend.get_lineage_trees()
+        self.assertNotIn(old, trees)
+        self.assertIn(keep, trees)
+        self.assertEqual(removed, 1)
 
     # ── blocked / trusted ──
     def test_blocked_lineage_lifecycle(self):
@@ -251,6 +261,34 @@ class StateBackendContract:
         h = self.backend.health_check()
         self.assertIn("status", h)
         self.assertIn("checks", h)
+
+    # ── telemetry condition wakeup ──
+    def test_wait_for_telemetry_immediate_when_ahead(self):
+        seq = self.backend.append_telemetry({"type": "AHEAD"})
+        self.assertTrue(self.backend.wait_for_telemetry(seq - 1, timeout=1.0))
+
+    def test_wait_for_telemetry_timeout(self):
+        self.assertFalse(self.backend.wait_for_telemetry(0, timeout=0.02))
+
+    def test_wait_for_telemetry_wakes_on_append(self):
+        result = []
+        started = threading.Event()
+
+        def waiter():
+            started.set()
+            t0 = time.monotonic()
+            woke = self.backend.wait_for_telemetry(0, timeout=2.0)
+            result.append((woke, time.monotonic() - t0))
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        started.wait(timeout=1.0)
+        time.sleep(0.03)
+        self.backend.append_telemetry({"type": "WAKE"})
+        t.join(timeout=1.0)
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0][0])
+        self.assertLess(result[0][1], 0.5)
 
 
 class TestInMemoryBackend(StateBackendContract, unittest.TestCase):

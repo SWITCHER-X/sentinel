@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 from typing import Dict, List, Set, Tuple, Any
 from dataclasses import dataclass
-from enum import Enum
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -58,7 +57,9 @@ VALID_TAGS = MITRE_TACTICS | {
     "data-exfiltration", "database", "fim", "critical-file", "etc-passwd",
     "etc-shadow", "persistence", "systemd", "kernel", "bootloader",
     "silent-download", "process-substitution", "encoded-payload", "obfuscation",
-    "python", "nodejs"
+    "python", "nodejs", "download-execute", "privilege", "tooling", "destructive",
+    "credential-access", "defense-evasion", "persistence", "exfiltration",
+    "discovery", "impact", "lateral-movement", "container-escape"
 }
 
 @dataclass
@@ -147,7 +148,7 @@ class RuleValidator:
             errors.append("Flags must be non-negative integer")
 
         # Pattern validation based on flags
-        if flags & RF_REGEX:
+        if pattern or binary_pattern:
             # Test regex compilation
             if pattern:
                 try:
@@ -176,7 +177,8 @@ class RuleValidator:
 
         # Network/File rules should have no cmdline/binary patterns unless combined
         if flags & (RF_NETWORK | RF_FILE_WRITE):
-            if not (flags & (RF_CMDLINE | RF_BINARY | RF_LINEAGE | RF_UID_RANGE)):
+            if not (flags & (RF_CMDLINE | RF_BINARY | RF_LINEAGE | RF_UID_RANGE)) \
+                    and not pattern:
                 warnings.append("Network/File rule with no matching criteria - handled separately in agent")
 
         # MITRE validation
@@ -218,17 +220,15 @@ class RuleValidator:
         total_warnings = sum(len(r.warnings) for r in self.results)
 
         print(f"\n{'='*60}")
-        print(f"VALIDATION REPORT")
+        print("VALIDATION REPORT")
         print(f"{'='*60}")
         print(f"Rules checked: {len(self.results)}")
         print(f"Errors: {total_errors}")
         print(f"Warnings: {total_warnings}")
         print(f"{'='*60}\n")
 
-        has_errors = False
         for result in self.results:
             if result.errors:
-                has_errors = True
                 print(f"[ERROR] Rule {result.rule_id} ({result.rule_name}):")
                 for e in result.errors:
                     print(f"  - {e}")

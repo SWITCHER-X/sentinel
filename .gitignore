@@ -13,9 +13,11 @@ dist/
 
 # Runtime state
 lineage_db.json
+agent_state.json
 sentinel.db
 *.log
 sentinel_alerts.json
+allowlist.key
 
 # Environment / secrets
 .env

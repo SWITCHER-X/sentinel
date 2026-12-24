@@ -10,41 +10,56 @@ Three tasks, in order of frequency:
 
 1. **Triage** — scan the feed and notice the event that matters (seconds).
 2. **Investigate** — open that event's lineage and understand the chain.
-3. **Respond** — block, trust, or export, and know what happened afterwards.
+3. **Respond** — block/unblock, trust/untrust, export, and know what happened
+   afterwards.
 
 Everything is designed around the lineage id, which is stable and printed on
-every event.
+every event. The console shows the active mode (learning/enforcing), feed
+freshness and a `last event … ago` warning when telemetry is stale.
 
 ## Lineage model
 
-A lineage is created when a process starts with no tracked parent (a login
-shell, a service, a container entrypoint). Every descendant joins the same
-lineage. The hub keeps the tree (`nodes`, `root_pid`, `first_seen`,
-`last_seen`, `threat_count`, `host`, `blocked`, `trusted`).
+A lineage is the process subtree that descends from a process. The hub keeps
+`nodes`, `root_pid`, `first_seen`, `last_seen`, `threat_count`, `host`,
+`blocked`, `trusted`.
 
 | State | Shown as | What it means |
 |---|---|---|
 | monitoring | `monitoring` | seen, no threat, younger than 10 minutes |
-| stable | `stable` | seen, no threat, alive longer than 10 minutes |
-| threat | `N threats` | at least one rule matched in this tree |
-| trusted | `trusted` | operator allowlisted it; alerts suppressed |
-| blocked | `blocked` | killed and refused in the kernel; survives restarts |
+| stable | `stable` | seen, no threat, older than 10 minutes |
+| threat | `N threats` | at least one rule matched in this subtree |
+| trusted | `trusted` | operator allowlisted it; alerts suppressed; reversible with Untrust |
+| blocked | `blocked` | stopped; kernel refuses its execs; reversible with Unblock |
 
-States are derived, not stored: threat > blocked > trusted > stable/monitoring.
-Stability exists so a healthy box does not look suspicious just because it has
-lineages open.
+States are derived: blocked > trusted > threat > stable/monitoring. Stability
+exists so a healthy box does not look suspicious just because it has lineages
+open.
+
+## Modes
+
+- **Learning (default):** rules are evaluated and logged; nothing is killed or
+  blocked. Operator blocks are recorded and take effect when enforce is enabled.
+- **Enforcing:** KILL/BLOCK actions run; operator blocks are pushed to the agent.
+  Switching to enforce asks for confirmation in the console.
+
+The mode is persisted in SQLite `meta.mode`; `SENTINEL_DEFAULT_MODE` only sets
+the default for a fresh database. The agent starts in learn until it receives a
+verified hub directive.
 
 ## Operations
 
 | Action | Where | Effect |
 |---|---|---|
-| Block | inspector, right-click, palette | intent to hub, command to agent, SIGKILL whole tree; persisted |
-| Trust | same | suppress alerts for the lineage/binary; never kills |
+| Block | inspector, context menu, palette | intent to hub; in enforce, SIGKILL the lineage subtree and block future execs; persisted |
+| Unblock | same (shown when blocked) | lift the block (and subtree) |
+| Trust | same | suppress alerts for the lineage subtree (also clears a block) |
+| Untrust | same (shown when trusted) | remove trust |
 | Inspect | click a row / `Enter` | process tree, events, MITRE, facts |
-| Export | `E` or palette | JSON of the currently filtered events |
-| Mode | header pill / palette | learn (log only) ⇄ enforce (kill) |
+| Export | `E`, footer or palette | JSON of the currently filtered events (refuses an empty view) |
+| Clear view | footer or palette | clears the local browser view only; hub data is kept |
+| Mode | header pill / palette | learn ⇄ enforce (enforce asks for confirmation) |
 | Diagnostics | empty state, palette | why is the pipeline not delivering |
-| Update | palette | staged build + health gate + zero-downtime swap |
+| Update | footer / palette | staged build + health gate + snapshot/rollback + swap |
 
 Every admin action is written to the audit table with the operator and time.
 
@@ -55,6 +70,9 @@ Every admin action is written to the audit table with the operator and time.
 The console diagnoses it: unit state, telemetry age, kernel BTF/tracefs/LSM,
 agent key, DB writability. Follow the first failing check; copy the command.
 Manually: `sudo journalctl -u sentinel-agent -n 80 --no-pager`.
+
+Note: with no `bpf` in the LSM list, the LSM hooks are disabled, but the
+tracepoint kill-switch still works. BTF and tracefs are required for the sensor.
 
 ### Agent restart loop
 
@@ -74,7 +92,8 @@ names the exact programs that failed.
 1. Switch to **learn** (stops kills while you investigate).
 2. Check the rule ids in the feed; one rule usually dominates.
 3. If benign: trust the lineage (fast) or fix the rule pattern (better).
-4. If real: block the root lineage, then export the evidence.
+4. If real: block the root lineage that is actually offending, then export the
+   evidence. Blocking a worker stops the worker subtree, not the parent service.
 
 ### Enforcement verification
 
@@ -88,9 +107,10 @@ kernel upgrades, rule-pack changes, or updates.
 ### Updating and rollback
 
 Updates stage into `/opt/sentinel.staging`, boot on `PORT+1`, must pass
-`/health`, then swap and reload. The old release keeps serving until the new one
-answers, so a failed update is a no-op. Rollback = reinstall the previous tag
-with `git checkout <tag> && sudo ./install.sh`.
+`/health`, snapshot the current tree + systemd units, then swap and reload. A
+failed cutover restores the snapshot and restarts the old release. The old
+release keeps serving until the new one answers, so a failed update is a no-op.
+Rollback = reinstall the previous tag with `git checkout <tag> && sudo ./install.sh`.
 
 ### Backup
 
@@ -101,6 +121,19 @@ Only two things matter:
 `sqlite3 /var/lib/sentinel/sentinel.db ".backup /backup/sentinel.db"` is safe
 while the hub runs.
 
+### Retention
+
+The hub prunes in the background while telemetry is flowing (`SENTINEL_MAINTENANCE_INTERVAL`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SENTINEL_LINEAGE_RETENTION_HOURS` | 24 | drop idle in-memory/Redis trees |
+| `SENTINEL_LINEAGE_MEMORY_MAX` | 5000 | hard cap on retained trees (blocked/trusted kept) |
+| `SENTINEL_EVENT_RETENTION_DAYS` | 14 | delete persisted events and audit rows |
+
+After pruning, the WAL is checkpointed. Watch disk free on `/var/lib` and adjust
+retention for your audit requirements.
+
 ## Metrics to watch
 
 | Signal | Healthy | Act when |
@@ -109,11 +142,13 @@ while the hub runs.
 | `killed_processes` | only rises on real detections | rises without alerts (rule too broad) |
 | telemetry age | < 5 min | > 5 min → diagnostics |
 | restart counter | stable | climbing → loader/attach problem |
-| disk free on `/var/lib` | > 200 MB | below → prune/rotate DB |
+| disk free on `/var/lib` | > 200 MB | below → prune/rotate DB or lower retention |
+| SSE client count | below `SENTINEL_STREAM_MAX_CLIENTS` | 503 on `/api/v1/stream` → raise cap/threads |
 
-## Scaling and retention
+## Scaling
 
 Single-node is the default (in-memory + SQLite). Set `SENTINEL_REDIS_URL` to
-share state across multiple gunicorn workers or a second hub; telemetry is capped
-in memory and rotated on disk. There is no built-in retention policy for the
-SQLite store yet — monitor its size if you keep months of history.
+share state across multiple gunicorn workers or a second hub; set
+`SENTINEL_WORKERS` > 1 only with Redis. `SENTINEL_THREADS` controls gthread
+workers (SSE holds a thread). Telemetry is capped in memory (10k) and persisted
+to SQLite, which is pruned by the retention setting.

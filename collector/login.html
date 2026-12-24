@@ -82,9 +82,9 @@ button:disabled { opacity: 0.55; cursor: progress; }
   <div class="brand"><strong>SENTINEL</strong><span>lineage EDR</span></div>
   <form id="f">
     <label for="u">Username</label>
-    <input id="u" name="username" autocomplete="username" autofocus spellcheck="false">
+    <input id="u" name="username" autocomplete="username" autofocus spellcheck="false" required aria-describedby="e">
     <label for="p">Password</label>
-    <input id="p" name="password" type="password" autocomplete="current-password">
+    <input id="p" name="password" type="password" autocomplete="current-password" required aria-describedby="e">
     <button type="submit" id="submit">Sign in</button>
     <div class="err" id="e" role="alert" aria-live="polite"></div>
   </form>

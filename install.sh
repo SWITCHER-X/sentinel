@@ -97,9 +97,14 @@ PROGRESS=0
 
 
 # ─── Source preflight (fail before touching the system) ───
-REQUIRED_SRC=(Makefile requirements.txt collector/sentinel_hub_lineage.py collector/sentinel_auth.py)
+REQUIRED_SRC=(Makefile requirements.txt tools/serve.py tools/self_update.py
+  collector/sentinel_hub_lineage.py collector/sentinel_auth.py
+  collector/sentinel_diagnostics.py collector/state.py
+  config/rules.yaml config/geo_rules.json config/trusted_binaries.json
+  deploy/sentinel-hub.service deploy/sentinel-update.service)
 if [[ $HUB_ONLY -eq 0 ]]; then
-  REQUIRED_SRC+=(agent/sentinel_lineage_agent.py ebpf/sentinel_lineage_core.bpf.c ebpf/vmlinux.h ebpf/sentinel_loader.c)
+  REQUIRED_SRC+=(agent/sentinel_lineage_agent.py ebpf/sentinel_lineage_core.bpf.c
+    ebpf/vmlinux.h ebpf/sentinel_loader.c deploy/sentinel-agent.service)
 fi
 for f in "${REQUIRED_SRC[@]}"; do
   [[ -e "$SRC_DIR/$f" ]] || die "source tree is incomplete: missing $f"
@@ -146,9 +151,18 @@ pkg_install() {
 
 # ─── Preflight: fail before changing anything ───
 printf '\n[*] Preflight checks\n'
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
-  || die "Python 3.10+ is required (found: $(python3 -V 2>&1))"
-printf '    ok   Python %s\n' "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+if command -v python3 >/dev/null 2>&1; then
+  if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+    printf '    ok   Python %s\n' "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  else
+    die "Python 3.10+ is required (found: $(python3 -V 2>&1)) — install a newer python3 or use a newer distribution"
+  fi
+else
+  note "python3 is not installed yet — it will be installed in step 1"
+fi
+
+KERNEL_RELEASE=$(uname -r 2>/dev/null || echo unknown)
+printf '    ok   kernel %s (%s)\n' "$KERNEL_RELEASE" "$(uname -m 2>/dev/null || echo '?')"
 
 free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
 for d in /opt /var/lib; do
@@ -206,8 +220,17 @@ printf '    ok   port %s is free\n' "$PORT"
 
 command -v systemctl >/dev/null 2>&1 || note "WARN: no systemd — services will be skipped"
 if [[ $HUB_ONLY -eq 0 ]]; then
-  [[ -f /sys/kernel/btf/vmlinux ]] || note "WARN: no /sys/kernel/btf/vmlinux — the agent will not load (the hub is fine)"
-  grep -qw bpf /sys/kernel/security/lsm 2>/dev/null || note "WARN: 'bpf' is not in the LSM list — LSM hooks will not attach"
+  if [[ ! -f /sys/kernel/btf/vmlinux ]]; then
+    note "WARN: no /sys/kernel/btf/vmlinux — CO-RE needs CONFIG_DEBUG_INFO_BTF=y; the hub still works"
+    note "      install the kernel's BTF package (e.g. linux-image-$(uname -r)) or run with --hub-only"
+  fi
+  if ! grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+    note "WARN: 'bpf' is not in /sys/kernel/security/lsm — LSM hooks will not attach (boot with lsm=...,bpf)"
+  fi
+  case "$(uname -m)" in
+    x86_64|aarch64|arm64) ;;
+    *) note "WARN: untested architecture $(uname -m) — the eBPF build may fail" ;;
+  esac
 fi
 printf '    ok   preflight complete\n'
 
@@ -217,13 +240,29 @@ BASE_DEPS=()
 case "$PKG" in
   apt-get)
     if [[ $PROGRESS -eq 1 ]]; then apt-get update -q; else apt-get update -qq; fi
-    BASE_DEPS=(python3 python3-venv python3-pip rsync curl openssl git) ;;
-  pacman)  BASE_DEPS=(python python-pip rsync curl openssl git) ;;
-  dnf|yum) BASE_DEPS=(python3 python3-pip rsync curl openssl git) ;;
-  zypper)  BASE_DEPS=(python3 python3-pip python3-venv rsync curl openssl) ;;
+    BASE_DEPS=(python3 python3-venv python3-pip rsync curl openssl git sudo) ;;
+  pacman)  BASE_DEPS=(python python-pip rsync curl openssl git sudo) ;;
+  dnf|yum) BASE_DEPS=(python3 python3-pip rsync curl openssl git sudo) ;;
+  zypper)  BASE_DEPS=(python3 python3-pip python3-venv rsync curl openssl git sudo) ;;
 esac
 pkg_install "${BASE_DEPS[@]}" || die "failed to install base dependencies"
 step_ok "base packages installed"
+
+find_python() {
+  local c
+  for c in ${SENTINEL_PYTHON:-} python3 python3.13 python3.12 python3.11 python3.10; do
+    [[ -n "$c" ]] || continue
+    command -v "$c" >/dev/null 2>&1 || continue
+    if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      command -v "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+PYTHON_BIN=$(find_python || true)
+[[ -n "$PYTHON_BIN" ]] || die "Python 3.10+ is required (found: $(python3 -V 2>&1)) — install a newer python3 or use a newer distribution"
+printf '       ok  using %s (%s)\n' "$PYTHON_BIN" "$("$PYTHON_BIN" -V 2>&1)"
 
 if [[ $HUB_ONLY -eq 0 ]]; then
   TOOLCHAIN=()
@@ -266,7 +305,10 @@ else
 fi
 install -d -m 755 "$OPT"
 install -d -m 750 -o sentinel -g sentinel "$VARLIB"
-install -d -m 750 "$ETC"
+# Sticky + group-writable: the unprivileged hub can create/replace only the
+# config files it owns (rules.yaml / geo_rules.json), never sentinel.env or
+# trusted_binaries.json (which stay root-owned).
+install -d -m 1770 -o root -g sentinel "$ETC"
 # Older installs (or a root-run credential sync) can leave state owned by root;
 # the hub runs as 'sentinel' and SQLite needs write access to the file AND dir.
 chown -R sentinel:sentinel "$VARLIB" 2>/dev/null || true
@@ -295,10 +337,17 @@ step "Preparing Python environment"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 if [[ -x "$OPT/.venv/bin/python" ]]; then
   note "reusing existing virtualenv"
+  if ! "$OPT/.venv/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+    note "existing virtualenv has Python < 3.10 — recreating it"
+    rm -rf "$OPT/.venv"
+  fi
+fi
+if [[ -x "$OPT/.venv/bin/python" ]]; then
+  :
 else
   note "creating virtualenv"
   spinner_start "creating virtualenv"
-  python3 -m venv "$OPT/.venv"
+  "$PYTHON_BIN" -m venv "$OPT/.venv"
   spinner_stop
 fi
 [[ -x "$OPT/.venv/bin/pip" ]] || "$OPT/.venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
@@ -307,7 +356,9 @@ PIP_FLAGS=(--no-input)
 if [[ $PROGRESS -eq 1 ]]; then PIP_FLAGS+=(--progress-bar on); else PIP_FLAGS+=(--quiet); fi
 if ! "$OPT/.venv/bin/pip" install "${PIP_FLAGS[@]}" -r "$OPT/requirements.txt"; then
   note "requirements.txt failed — falling back to explicit package list"
-  "$OPT/.venv/bin/pip" install "${PIP_FLAGS[@]}" flask pyyaml requests psutil geoip2 gunicorn
+  "$OPT/.venv/bin/pip" install "${PIP_FLAGS[@]}" \
+    "flask>=3.0.0" "pyyaml>=6.0" "requests>=2.31.0" "psutil>=5.9.0" \
+    "geoip2>=4.7.0" "gunicorn>=21.2.0"
 fi
 chown -R sentinel:sentinel "$OPT/.venv"
 step_ok "Python deps installed"
@@ -320,8 +371,28 @@ if [[ $HUB_ONLY -eq 1 ]]; then
 else
   MAKE=(make)
   if command -v ccache >/dev/null 2>&1; then MAKE=(make CLANG="ccache clang"); fi
+  ARCH=$(uname -m)
+  BPF_ARGS=()
+  case "$ARCH" in
+    x86_64) : ;;
+    aarch64|arm64)
+      # The checked-in Makefile defaults to __TARGET_ARCH_x86; override the
+      # CO-RE flags on ARM so struct layouts (pt_regs) match the running kernel.
+      BPF_INC_ROOT=""
+      for d in /usr/include/bpf /usr/local/include/bpf "/usr/include/${ARCH}-linux-gnu/bpf"; do
+        if [[ -f "$d/bpf_helpers.h" ]]; then BPF_INC_ROOT=$(dirname "$d"); break; fi
+      done
+      BPF_FLAGS="-target bpf -D__TARGET_ARCH_arm64 -I./ebpf"
+      [[ -n "$BPF_INC_ROOT" ]] && BPF_FLAGS+=" -I$BPF_INC_ROOT"
+      BPF_FLAGS+=" -Wall -O2 -g"
+      BPF_ARGS=(BPF_CFLAGS_CORE="$BPF_FLAGS")
+      ;;
+    *)
+      note "WARN: untested architecture $ARCH — trying default eBPF flags"
+      ;;
+  esac
   spinner_start "compiling eBPF (clang) and loader (gcc)"
-  if ( cd "$OPT" && "${MAKE[@]}" build-core build-loader >/tmp/sentinel-build.log 2>&1 ); then
+  if ( cd "$OPT" && "${MAKE[@]}" build-core build-loader "${BPF_ARGS[@]}" >/tmp/sentinel-build.log 2>&1 ); then
     spinner_stop
     for f in "$OPT/build/sentinel_lineage_core.o" "$OPT/build/sentinel-loader"; do
       [[ -s "$f" ]] || { cat /tmp/sentinel-build.log >&2; die "build did not produce $f"; }
@@ -340,6 +411,16 @@ step "Writing configuration and secrets"
 for f in rules.yaml geo_rules.json trusted_binaries.json; do
   if [[ -f "$OPT/config/$f" && ! -f "$ETC/$f" ]]; then cp "$OPT/config/$f" "$ETC/$f"; fi
 done
+# The hub's admin API saves rules/geo with an atomic rename, so the files AND
+# directory must be writable by the service account. trusted_binaries.json and
+# sentinel.env stay root-owned; the sticky directory prevents replacing them.
+for f in rules.yaml geo_rules.json; do
+  if [[ -f "$ETC/$f" ]]; then
+    chown sentinel:sentinel "$ETC/$f"
+    chmod 640 "$ETC/$f"
+  fi
+done
+[[ -f "$ETC/trusted_binaries.json" ]] && chmod 644 "$ETC/trusted_binaries.json"
 
 GEN_CAT=$ETC/sentinel.env
 EXISTING_INSTALL=0
@@ -353,6 +434,23 @@ if [[ $EXISTING_INSTALL -eq 0 ]]; then
 else
   note "keeping existing $GEN_CAT"
 fi
+
+# Merge newly introduced non-secret defaults into an existing env file without
+# touching any operator-set value (and never appending CHANGE_ME placeholders).
+merge_env_defaults() {
+  local key val line
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    [[ -n "$val" ]] || continue
+    [[ "$val" == CHANGE_ME* ]] && continue
+    grep -q "^${key}=" "$GEN_CAT" 2>/dev/null && continue
+    printf '%s=%s\n' "$key" "$val" >> "$GEN_CAT"
+    note "env: added default $key"
+  done < "$OPT/.env.example"
+}
+merge_env_defaults
 
 set_secret() {  # key value — replace the line, whatever it currently holds
   local key=$1 val=$2 tmp
@@ -403,9 +501,19 @@ add_secret "SENTINEL_AGENT_KEY"      "$(openssl rand -hex 32 2>/dev/null || head
 add_secret "SENTINEL_SESSION_SECRET" "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | xxd -p -c 64)"
 add_secret "SENTINEL_ALLOWLIST_KEY"  "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | xxd -p -c 64)"
 add_secret "SENTINEL_DB_PATH"        "$VARLIB/sentinel.db"
-UPDATE_BRANCH=$(git -C "$SRC_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)
-[[ "$UPDATE_BRANCH" == "HEAD" ]] && UPDATE_BRANCH=master
-add_secret "SENTINEL_UPDATE_REF"      "$UPDATE_BRANCH"
+# If the install source is an exact release tag, track that tag (updates stay on
+# the pinned release); otherwise track the checked-out branch. Never overwrite
+# an operator's existing SENTINEL_UPDATE_REF.
+UPDATE_REF_DEFAULT=$(git -C "$SRC_DIR" describe --tags --exact-match 2>/dev/null || true)
+if [[ -z "$UPDATE_REF_DEFAULT" ]]; then
+  UPDATE_REF_DEFAULT=$(git -C "$SRC_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo master)
+  [[ "$UPDATE_REF_DEFAULT" == "HEAD" ]] && UPDATE_REF_DEFAULT=master
+fi
+if [[ $EXISTING_INSTALL -eq 0 ]]; then
+  set_secret "SENTINEL_UPDATE_REF" "$UPDATE_REF_DEFAULT"
+else
+  add_secret "SENTINEL_UPDATE_REF" "$UPDATE_REF_DEFAULT"
+fi
 
 # Never leave a placeholder behind: the hub refuses to boot on one.
 if grep -q '=CHANGE_ME' "$GEN_CAT"; then
@@ -417,6 +525,11 @@ step_ok "config in $ETC"
 
 # ─── [7/8] systemd services ───
 step "Installing and starting services"
+# Management CLI: a symlink so `sentinelctl` resolves the repo root correctly.
+chmod 755 "$OPT/tools/sentinelctl.py" 2>/dev/null || true
+ln -sfn "$OPT/tools/sentinelctl.py" /usr/local/bin/sentinelctl
+note "installed command: sentinelctl"
+
 SYSTEMD=0
 if command -v systemctl >/dev/null 2>&1; then
   SYSTEMD=1
@@ -436,13 +549,19 @@ if command -v systemctl >/dev/null 2>&1; then
 
   # Let the unprivileged hub trigger exactly one root action: the updater.
   SUDOERS_FILE=/etc/sudoers.d/sentinel-update
-  printf 'sentinel ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block sentinel-update.service\n' > "$SUDOERS_FILE"
-  chmod 440 "$SUDOERS_FILE"
-  if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
+  SYSTEMCTL_BIN=$(command -v systemctl || echo /usr/bin/systemctl)
+  if ! command -v sudo >/dev/null 2>&1; then
     rm -f "$SUDOERS_FILE"
-    note "WARN: sudoers drop-in failed validation — dashboard updates disabled"
+    note "WARN: sudo is not installed — dashboard updates disabled (install sudo or run install.sh again)"
   else
-    note "dashboard update trigger installed"
+    printf 'sentinel ALL=(root) NOPASSWD: %s start --no-block sentinel-update.service\n' "$SYSTEMCTL_BIN" > "$SUDOERS_FILE"
+    chmod 440 "$SUDOERS_FILE"
+    if command -v visudo >/dev/null 2>&1 && ! visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
+      rm -f "$SUDOERS_FILE"
+      note "WARN: sudoers drop-in failed validation — dashboard updates disabled"
+    else
+      note "dashboard update trigger installed"
+    fi
   fi
 
   if [[ $HUB_ONLY -eq 0 ]]; then
@@ -565,6 +684,9 @@ agent_enabled()   { systemctl is-enabled --quiet sentinel-agent 2>/dev/null; }
 update_ready()    { [[ -f /etc/sudoers.d/sentinel-update ]] && [[ -f /etc/systemd/system/sentinel-update.service ]]; }
 state_owned()     { [[ "$(stat -c %U "$VARLIB" 2>/dev/null)" == "sentinel" ]] && \
                     { [[ ! -e "$VARLIB/sentinel.db" ]] || [[ "$(stat -c %U "$VARLIB/sentinel.db")" == "sentinel" ]]; }; }
+hub_config_owned(){ local f; for f in rules.yaml geo_rules.json; do
+                      [[ "$(stat -c %U "$ETC/$f" 2>/dev/null)" == "sentinel" ]] || return 1
+                    done; }
 rules_ok()        { "$OPT/.venv/bin/python" "$OPT/tools/validate_rules.py" "$ETC/rules.yaml" 2>&1 | grep -q "All rules passed"; }
 login_ok() {
   PORT="$PORT" CHECK_PW="$ADMIN_PW_SYNCED" CHECK_USER="$ADMIN_USER_SYNCED" "$OPT/.venv/bin/python" - <<'PYLOGIN'
@@ -593,10 +715,15 @@ run_chk  "secrets have no CHANGE_ME placeholders" no_placeholders "$GEN_CAT"
 run_chk  "admin password auto-generated (>=12 chars)" admin_pw_ok
 run_chk  "secret file permissions are 600" env_perms "$GEN_CAT"
 run_chk  "state dir and auth DB owned by sentinel" state_owned
+run_chk  "rules/geo config writable by the hub service" hub_config_owned
 run_warn "dashboard self-update wired" update_ready
 run_chk  "Python env imports flask" py_import flask
 run_chk  "Python env imports yaml" py_import yaml
+run_chk  "Python env imports requests" py_import requests
+run_chk  "Python env imports psutil" py_import psutil
+run_chk  "Python env imports geoip2" py_import geoip2
 run_chk  "Python env imports gunicorn" py_import gunicorn
+run_warn "sentinelctl command installed" have_exe /usr/local/bin/sentinelctl
 run_chk  "rules file validates" rules_ok
 if [[ $SYSTEMD -eq 1 ]]; then
   run_chk  "hub /health is healthy" health_ok

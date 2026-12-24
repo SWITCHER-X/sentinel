@@ -8,7 +8,7 @@ import time
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
-from typing import Any, Dict, List, Optional, Set, Callable
+from typing import Dict, List, Set, Callable
 
 # Try to import redis, but don't require it for InMemoryState
 try:
@@ -42,6 +42,16 @@ class StateBackend(ABC):
         pass
 
     @abstractmethod
+    def wait_for_telemetry(self, last_seq: int, timeout: float = 15.0) -> bool:
+        """Wait until telemetry sequence exceeds last_seq or timeout elapses."""
+        pass
+
+    @abstractmethod
+    def get_telemetry_since(self, last_seq: int) -> List[Dict]:
+        """Return events newer than last_seq, oldest first."""
+        pass
+
+    @abstractmethod
     def get_lineage_trees(self) -> Dict[int, Dict]:
         """Get all lineage trees."""
         pass
@@ -49,6 +59,11 @@ class StateBackend(ABC):
     @abstractmethod
     def update_lineage_tree(self, lineage_id: int, update_fn: Callable[[Dict], None]) -> None:
         """Update a lineage tree atomically."""
+        pass
+
+    @abstractmethod
+    def prune_lineage_trees(self, cutoff: float, max_trees: int, keep: Set[int]) -> int:
+        """Drop stale/old trees (never ids in keep); return the number removed."""
         pass
 
     @abstractmethod
@@ -124,7 +139,10 @@ class InMemoryState(StateBackend):
 
     def __init__(self, max_telemetry: int = 10000):
         self._lock = threading.RLock()
-        self._mode = "enforce"
+        self._telemetry_cond = threading.Condition(self._lock)
+        # Fail safe: learn mode logs everything and kills nothing until an
+        # operator (or the hub's persisted mode) explicitly selects enforce.
+        self._mode = "learn"
         self._telemetry = deque(maxlen=max_telemetry)
         self._event_seq = 0
         self._lineage_trees = {}
@@ -151,7 +169,21 @@ class InMemoryState(StateBackend):
             self._event_seq += 1
             event["_seq"] = self._event_seq
             self._telemetry.appendleft(event)
+            self._telemetry_cond.notify_all()
             return self._event_seq
+
+    def wait_for_telemetry(self, last_seq: int, timeout: float = 15.0) -> bool:
+        with self._telemetry_cond:
+            if self._event_seq > last_seq:
+                return True
+            return self._telemetry_cond.wait_for(
+                lambda: self._event_seq > last_seq, timeout=timeout
+            )
+
+    def get_telemetry_since(self, last_seq: int) -> List[Dict]:
+        with self._lock:
+            return [e for e in reversed(self._telemetry)
+                    if e.get("_seq", 0) > last_seq]
 
     def get_lineage_trees(self) -> Dict[int, Dict]:
         with self._lock:
@@ -172,6 +204,26 @@ class InMemoryState(StateBackend):
                     "last_seen": time.time()
                 }
             update_fn(self._lineage_trees[lineage_id])
+
+    def prune_lineage_trees(self, cutoff: float, max_trees: int, keep: Set[int]) -> int:
+        with self._lock:
+            removed = 0
+            for lid in list(self._lineage_trees):
+                if lid in keep:
+                    continue
+                tree = self._lineage_trees[lid]
+                if float(tree.get("last_seen") or 0) < cutoff:
+                    del self._lineage_trees[lid]
+                    removed += 1
+            overflow = len(self._lineage_trees) - max_trees
+            if overflow > 0:
+                candidates = sorted(
+                    (lid for lid in self._lineage_trees if lid not in keep),
+                    key=lambda x: float(self._lineage_trees[x].get("last_seen") or 0))
+                for lid in candidates[:overflow]:
+                    del self._lineage_trees[lid]
+                    removed += 1
+            return removed
 
     def get_blocked_lineages(self) -> Set[int]:
         with self._lock:
@@ -216,8 +268,8 @@ class InMemoryState(StateBackend):
     def clear_login_failures(self, ip: str, username: str = None) -> None:
         with self._lock:
             self._login_failures.pop(ip, None)
-            if username and hasattr(self, '_user_failures'):
-                self._user_failures.pop(username, None)
+            if username:
+                self._login_failures.pop(username, None)
 
     def get_stats(self) -> Dict:
         with self._lock:
@@ -282,6 +334,7 @@ class RedisState(StateBackend):
             raise RuntimeError("redis-py not installed. Install with: pip install redis")
         self._redis = redis.from_url(url, decode_responses=True)
         self._lock = threading.RLock()  # Local lock for compound operations
+        self._telemetry_cond = threading.Condition()
         self._pubsub = self._redis.pubsub()
         self._pubsub.subscribe("sentinel:commands")
         self._start_time = time.time()
@@ -291,13 +344,15 @@ class RedisState(StateBackend):
     TELEMETRY_KEY = "sentinel:telemetry"
     EVENT_SEQ_KEY = "sentinel:event_seq"
     LINEAGE_PREFIX = "sentinel:lineage:"
+    LINEAGE_INDEX_KEY = "sentinel:lineage_index"
     BLOCKED_KEY = "sentinel:blocked_lineages"
     TRUSTED_KEY = "sentinel:trusted_lineages"
     NODES_KEY = "sentinel:connected_nodes"
     LOGIN_FAIL_PREFIX = "sentinel:login_fail:"
 
     def get_mode(self) -> str:
-        return self._redis.get(self.MODE_KEY) or "enforce"
+        mode = self._redis.get(self.MODE_KEY)
+        return mode if mode in ("learn", "enforce") else "learn"
 
     def set_mode(self, mode: str) -> None:
         self._redis.set(self.MODE_KEY, mode)
@@ -316,10 +371,34 @@ class RedisState(StateBackend):
         pipe.lpush(self.TELEMETRY_KEY, json.dumps(event))
         pipe.ltrim(self.TELEMETRY_KEY, 0, 9999)
         pipe.execute()
+        with self._telemetry_cond:
+            self._telemetry_cond.notify_all()
         return seq
 
+    def _current_seq(self) -> int:
+        val = self._redis.get(self.EVENT_SEQ_KEY)
+        return int(val) if val else 0
+
+    def wait_for_telemetry(self, last_seq: int, timeout: float = 15.0) -> bool:
+        # Cross-worker wakeups cannot use a local Condition, so poll the shared
+        # sequence cheaply. 0.05s keeps SSE latency low without a busy loop.
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if self._current_seq() > last_seq:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+
+    def get_telemetry_since(self, last_seq: int) -> List[Dict]:
+        # Lists are stored newest-first; read all and filter. The 10k cap bounds it.
+        data = self.get_telemetry_logs()
+        return [e for e in reversed(data) if e.get("_seq", 0) > last_seq]
+
     def get_lineage_trees(self) -> Dict[int, Dict]:
-        keys = self._redis.keys(f"{self.LINEAGE_PREFIX}*")
+        keys = [f"{self.LINEAGE_PREFIX}{lid}"
+                for lid in self._redis.smembers(self.LINEAGE_INDEX_KEY)]
         trees = {}
         for key in keys:
             data = self._redis.get(key)
@@ -345,6 +424,31 @@ class RedisState(StateBackend):
             }
             update_fn(tree)
             self._redis.set(key, json.dumps(tree, default=str))
+            self._redis.sadd(self.LINEAGE_INDEX_KEY, f"{lineage_id:016x}")
+
+    def prune_lineage_trees(self, cutoff: float, max_trees: int, keep: Set[int]) -> int:
+        keys = [f"{self.LINEAGE_PREFIX}{lid}"
+                for lid in self._redis.smembers(self.LINEAGE_INDEX_KEY)]
+        trees = {}
+        for key in keys:
+            data = self._redis.get(key)
+            if not data:
+                continue
+            try:
+                trees[int(key.rsplit(":", 1)[-1], 16)] = json.loads(data)
+            except (TypeError, ValueError):
+                continue
+        doomed = [lid for lid, t in trees.items()
+                  if lid not in keep and float(t.get("last_seen") or 0) < cutoff]
+        overflow = len(trees) - len(doomed) - max_trees
+        if overflow > 0:
+            candidates = sorted((lid for lid in trees if lid not in keep and lid not in doomed),
+                                key=lambda x: float(trees[x].get("last_seen") or 0))
+            doomed.extend(candidates[:overflow])
+        for lid in doomed:
+            self._redis.delete(f"{self.LINEAGE_PREFIX}{lid:016x}")
+            self._redis.srem(self.LINEAGE_INDEX_KEY, f"{lid:016x}")
+        return len(doomed)
 
     def get_blocked_lineages(self) -> Set[int]:
         return {int(x, 16) for x in self._redis.smembers(self.BLOCKED_KEY)}
@@ -387,7 +491,7 @@ class RedisState(StateBackend):
     def clear_login_failures(self, ip: str, username: str = None) -> None:
         self._redis.delete(f"{self.LOGIN_FAIL_PREFIX}{ip}")
         if username:
-            self._redis.delete(f"login_fail:user:{username}")
+            self._redis.delete(f"{self.LOGIN_FAIL_PREFIX}{username}")
 
     def get_stats(self) -> Dict:
         with self._lock:

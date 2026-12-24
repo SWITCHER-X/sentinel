@@ -22,8 +22,8 @@ import socket
 import struct
 import functools
 from collections import defaultdict, deque
-from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Optional, Set, Tuple, Any
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set
 from types import SimpleNamespace
 
 # ─── Configuration ───
@@ -55,9 +55,11 @@ LOADER_BINARY = os.getenv("SENTINEL_LOADER", os.path.join(_PROJECT_DIR, "build",
 EBPF_SOURCE = EBPF_SOURCE_CORE
 COLLECTOR_URL = os.getenv("SENTINEL_COLLECTOR_URL", "http://127.0.0.1:5000/api/v1/telemetry")
 AGENT_KEY = os.getenv("SENTINEL_AGENT_KEY", "")
+NODE_ID = os.getenv("SENTINEL_NODE_ID", socket.gethostname())
 
 # ─── Enforcement mode (learn = observe-only; hub is the source of truth) ───
-ENFORCEMENT_MODE = "enforce"
+# Fail safe: until a verified hub directive explicitly selects enforce, log only.
+ENFORCEMENT_MODE = "learn"
 
 # ─── Signed allowlist engine ───
 ALLOWLIST_KEY_FILE = os.getenv("SENTINEL_ALLOWLIST_KEY_FILE",
@@ -202,16 +204,14 @@ def _sync_trusted_paths():
 
 
 def _seed_self_trusted():
-    """Pin the agent's own binary and mark its running process trusted in-kernel,
-    so the task_kill LSM hook refuses to let anything kill the agent."""
-    me = os.path.realpath(__file__)
-    _path_hashes.setdefault(me, (hash_binary(me), 0, 0))
-    if _insert_trusted_path(me):
-        print(f"[*] kernel trust: pinned agent binary {me}")
-    # Note: we can't directly write to lineage_map from userspace anymore.
-    # The kernel will see our exec and mark us trusted via the trusted_binaries map.
-    # For the running process, we rely on the parent's lineage or the kernel's LSM.
-    print(f"[*] kernel trust: agent pid {os.getpid()} will be shielded by task_kill LSM")
+    """Add the running agent to the kernel's protected-pid map. The task_kill
+    LSM hook then refuses signals from other processes (PID 1 may still stop
+    the service), without making every process of a trusted binary unkillable."""
+    try:
+        loader.protect(os.getpid())
+        print(f"[*] kernel protection: agent pid {os.getpid()} shielded by task_kill LSM")
+    except Exception as e:
+        print(f"[-] kernel protection failed for agent pid: {e}")
 
 
 def _apply_hash_allowlist(hashes: set):
@@ -258,19 +258,27 @@ def apply_directive(payload: dict) -> bool:
     _apply_hash_allowlist({e["value"] for e in body.get("allowlist", [])
                            if e.get("tier") == "hash" and len(e.get("value", "")) == 64})
 
+    new_trusted: Set[int] = set()
     for cmd in body.get("commands", []):
+        if not isinstance(cmd, dict):
+            continue
         ctype = cmd.get("type")
         try:
             lid = int(cmd["lineage_id"], 16)
         except (KeyError, ValueError, TypeError):
             continue
-        if ctype == "unblock_lineage":
+        if ctype == "trust_lineage":
+            new_trusted.add(lid)
+        elif ctype == "unblock_lineage":
             # Unblock is a relaxation: apply it in either mode.
             unblock_lineage(lid)
         elif (ctype == "block_lineage" and cmd.get("action") == "kill"
               and ENFORCEMENT_MODE == "enforce"):
             if lid not in blocked_lineages:
                 block_lineage(lid, Rule(id=0, name="Operator block (hub)", pattern=""))
+    # The hub sends the full trusted set, so reconciliation also applies untrust.
+    trusted_lineages.clear()
+    trusted_lineages.update(new_trusted)
     return True
 
 
@@ -319,14 +327,17 @@ class Rule:
     name: str
     pattern: str
     binary_pattern: str = ""
-    action: str = "KILL"
-    severity: str = "HIGH"
+    action: str = "ALERT"
+    severity: str = "MEDIUM"
     lineage_id: int = 0
     flags: int = 0
     uid_min: int = 0
     uid_max: int = 0
+    mitre: List[str] = field(default_factory=list)
+    tags: List[str] = field(default_factory=list)
     compiled_pattern: Optional[re.Pattern] = None
     compiled_binary: Optional[re.Pattern] = None
+    disabled: bool = False
 
 # ─── Global State ───
 lineage_tree: Dict[int, LineageEntry] = {}  # pid -> entry
@@ -334,6 +345,8 @@ lineage_by_id: Dict[int, LineageEntry] = {}  # lineage_id -> root entry
 rules: List[Rule] = []
 trusted_hashes: Set[str] = set()
 blocked_lineages: Set[int] = set()
+_blocked_roots: Dict[int, Set[int]] = {}
+trusted_lineages: Set[int] = set()
 geo_rules: Dict = {"ALLOW": [], "BLOCK": []}
 telemetry_buffer: deque = deque(maxlen=10000)
 stats = {
@@ -520,6 +533,9 @@ class KernelLoader:
     def untrust(self, key: bytes):
         self.send_command(f"untrust {int.from_bytes(key, 'little'):016x}")
 
+    def protect(self, pid: int):
+        self.send_command(f"protect {int(pid)}")
+
     def stop(self):
         """Stop the loader process."""
         self._running = False
@@ -562,14 +578,36 @@ def _hash_cached(path: str, ino: int, size: int, mtime_ns: int) -> str:
     return h.hexdigest()
 
 def load_trusted_binaries():
-    """Load trusted binary hashes from config into the config-pin set."""
+    """Load trusted binary hashes (and optionally paths) from config."""
     global _config_hashes
     trusted_file = TRUSTED_BINARIES_FILE
     if os.path.exists(trusted_file):
         try:
             with open(trusted_file, "r") as f:
                 data = json.load(f)
-                _config_hashes = set(data.get("hashes", []))
+                hashes = set(data.get("hashes", []))
+                # Paths are trusted by content: hash the real file once and pin
+                # both the configured and resolved path strings.
+                for path in data.get("paths", []):
+                    if not isinstance(path, str) or not path:
+                        continue
+                    h = hash_binary(path)
+                    if not h:
+                        continue
+                    hashes.add(h)
+                    try:
+                        st = os.stat(path)
+                        _path_hashes[path] = (h, st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        continue
+                    real = os.path.realpath(path)
+                    if real != path:
+                        try:
+                            rst = os.stat(real)
+                            _path_hashes[real] = (h, rst.st_mtime_ns, rst.st_size)
+                        except OSError:
+                            pass
+                _config_hashes = hashes
             _recompute_trusted()
             print(f"[*] Loaded {len(_config_hashes)} trusted binary hashes")
         except Exception as e:
@@ -581,17 +619,23 @@ def save_lineage_db():
     try:
         data = {
             "blocked_lineages": list(blocked_lineages),
-            "trusted_lineages": list(trusted_hashes),
+            "blocked_roots": {f"{k:016x}": [f"{x:016x}" for x in v]
+                              for k, v in _blocked_roots.items()},
+            "trusted_lineage_ids": list(trusted_lineages),
             "saved_at": time.time()
         }
-        with open(LINEAGE_DB_PATH, "w") as f:
+        tmp = f"{LINEAGE_DB_PATH}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
             json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, LINEAGE_DB_PATH)
     except Exception as e:
         print(f"[-] Failed to save lineage DB: {e}")
 
 def load_lineage_db():
     """Load lineage tree from disk"""
-    global lineage_tree, lineage_by_id, blocked_lineages
+    global lineage_tree, lineage_by_id, blocked_lineages, trusted_lineages, _blocked_roots
     if not os.path.exists(LINEAGE_DB_PATH):
         return
     try:
@@ -599,8 +643,18 @@ def load_lineage_db():
             data = json.load(f)
         # Only blocked_lineages and trusted_hashes are persisted; tree is rebuilt from live events
         blocked_lineages = set(data.get("blocked_lineages", []))
-        # trusted_hashes are loaded from config/allowlist separately
-        print(f"[*] Loaded lineage DB: {len(blocked_lineages)} blocked lineages")
+        trusted_lineages = set(data.get("trusted_lineage_ids", []))
+        _blocked_roots = {}
+        for k, ids in (data.get("blocked_roots") or {}).items():
+            try:
+                _blocked_roots[int(k, 16)] = {int(x, 16) for x in ids}
+            except (TypeError, ValueError):
+                continue
+        # Older files have no roots map: treat each blocked id as its own root.
+        for lid in blocked_lineages:
+            _blocked_roots.setdefault(lid, {lid})
+        print(f"[*] Loaded lineage DB: {len(blocked_lineages)} blocked lineages, "
+              f"{len(trusted_lineages)} trusted")
     except Exception as e:
         print(f"[-] Failed to load lineage DB: {e}")
 
@@ -614,17 +668,27 @@ def load_rules():
         raw_rules = data.get("rules", [])
         rules = []
         for r in raw_rules:
+            if not isinstance(r, dict):
+                continue
+            action = str(r.get("action", "ALERT")).upper()
+            if action not in ACTION_MAP:
+                action = "ALERT"
+            severity = str(r.get("severity", "MEDIUM")).upper()
+            if severity not in SEVERITY_MAP:
+                severity = "MEDIUM"
             rule = Rule(
                 id=r.get("id", 0),
                 name=r.get("name", ""),
-                pattern=r.get("pattern", ""),
-                binary_pattern=r.get("binary_pattern", ""),
-                action=r.get("action", "KILL"),
-                severity=r.get("severity", "HIGH"),
-                lineage_id=r.get("lineage_id", 0),
-                flags=r.get("flags", 0),
+                pattern=str(r.get("pattern") or ""),
+                binary_pattern=str(r.get("binary_pattern") or ""),
+                action=action,
+                severity=severity,
+                lineage_id=r.get("lineage_id", 0) or 0,
+                flags=int(r.get("flags") or 0),
                 uid_min=r.get("uid_min", 0),
                 uid_max=r.get("uid_max", 0),
+                mitre=[str(x) for x in (r.get("mitre") or [])],
+                tags=[str(x) for x in (r.get("tags") or [])],
             )
             # A rule that defines a pattern or binary_pattern must actually test it.
             # Network / file-integrity rules are scoped to their own event types.
@@ -636,19 +700,22 @@ def load_rules():
                 if rule.flags & (RF_BINARY | RF_CMDLINE):
                     rule.flags |= RF_REGEX
             # Validate regex patterns for catastrophic backtracking (nested quantifiers, etc.)
-            if rule.pattern and (rule.flags & RF_REGEX):
+            if rule.pattern:
                 if _is_dangerous_regex(rule.pattern):
                     print(f"[!] Rule {rule.id}: pattern rejected — dangerous regex: {rule.pattern[:80]}")
                     rule.compiled_pattern = None
+                    rule.disabled = True
                 else:
                     try:
                         rule.compiled_pattern = re.compile(rule.pattern, re.IGNORECASE)
                     except re.error:
                         rule.compiled_pattern = None
+                        rule.disabled = True
             if rule.binary_pattern and (rule.flags & RF_BINARY):
                 if _is_dangerous_regex(rule.binary_pattern):
                     print(f"[!] Rule {rule.id}: binary_pattern rejected — dangerous regex: {rule.binary_pattern[:80]}")
                     rule.compiled_binary = None
+                    rule.disabled = True
                 else:
                     try:
                         # match at the start of the executable NAME, not anywhere in the path
@@ -656,6 +723,7 @@ def load_rules():
                             r"(?:" + rule.binary_pattern + r")(?![A-Za-z0-9])", re.IGNORECASE)
                     except re.error:
                         rule.compiled_binary = None
+                        rule.disabled = True
             rules.append(rule)
         print(f"[*] Loaded {len(rules)} detection rules")
     except Exception as e:
@@ -672,6 +740,10 @@ def load_geo_rules():
 
 def dispatch_telemetry(payload: dict):
     """Send telemetry to collector hub — non-blocking, queues for worker thread."""
+    if isinstance(payload, dict):
+        payload.setdefault("node_id", NODE_ID)
+        payload.setdefault("host", NODE_ID)
+        payload.setdefault("binary", payload.get("binary_path") or payload.get("filename") or "")
     try:
         telemetry_queue.put_nowait(payload)
     except queue.Full:
@@ -687,26 +759,34 @@ _telemetry_drops = 0
 _telemetry_worker_started = False
 
 def _telemetry_worker():
-    """Background thread that sends telemetry from the queue."""
+    """Background thread that batches telemetry from the queue into one request."""
     global _telemetry_drops
     while running:
         try:
-            payload = telemetry_queue.get(timeout=1)
-            data = json.dumps(payload).encode("utf-8")
-            headers = {"Content-Type": "application/json", "User-Agent": "Sentinel-Lineage-Agent"}
-            if AGENT_KEY:
-                headers["X-Sentinel-Key"] = AGENT_KEY
-            req = urllib.request.Request(
-                COLLECTOR_URL,
-                data=data,
-                headers=headers
-            )
-            with urllib.request.urlopen(req, timeout=2):
-                pass
+            first = telemetry_queue.get(timeout=1)
         except queue.Empty:
             continue
+        batch = [first]
+        deadline = time.monotonic() + 0.15
+        while len(batch) < 200:
+            try:
+                batch.append(telemetry_queue.get_nowait())
+                continue
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+        data = json.dumps(batch).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "Sentinel-Lineage-Agent"}
+        if AGENT_KEY:
+            headers["X-Sentinel-Key"] = AGENT_KEY
+        req = urllib.request.Request(COLLECTOR_URL, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                pass
         except Exception as e:
-            print(f"[-] Telemetry dispatch error: {e}")
+            print(f"[-] Telemetry dispatch error ({len(batch)} events dropped): {e}")
+            time.sleep(1.0)
 
 def _start_telemetry_worker():
     """Start the telemetry worker thread if not already started."""
@@ -718,6 +798,8 @@ def _start_telemetry_worker():
 
 def match_rule(entry: LineageEntry, rule: Rule) -> bool:
     """Check if lineage entry matches rule"""
+    if rule.disabled:
+        return False
     # Lineage ID match
     if rule.flags & RF_LINEAGE:
         if rule.lineage_id != 0:
@@ -743,6 +825,8 @@ def match_rule(entry: LineageEntry, rule: Rule) -> bool:
         if rule.compiled_binary:
             if not rule.compiled_binary.match(target):
                 return False
+        elif rule.flags & RF_REGEX:
+            return False   # invalid regex -> rule disabled, never a substring fallback
         elif rule.binary_pattern.lower() != target.lower():
             return False
 
@@ -754,6 +838,8 @@ def match_rule(entry: LineageEntry, rule: Rule) -> bool:
         if rule.compiled_pattern:
             if not rule.compiled_pattern.search(target):
                 return False
+        elif rule.flags & RF_REGEX:
+            return False   # invalid regex -> rule disabled, never a substring fallback
         elif rule.pattern.lower() not in target.lower():
             return False
 
@@ -906,61 +992,70 @@ def handle_exec_event(event_dict: dict):
     if ppid in lineage_tree:
         lineage_tree[ppid].children.append(pid)
 
-    # Rule matching
-    for rule in rules:
-        if match_rule(entry, rule):
-            entry.rule_matched = rule.id
-            entry.flags |= LF_SUSPICIOUS
+    lineage_trusted = (lineage_id in trusted_lineages or
+                       (parent_lineage_id and parent_lineage_id in trusted_lineages))
 
-            alert = {
-                "type": "EXEC_THREAT",
-                "rule_id": rule.id,
-                "rule_name": rule.name,
-                "severity": rule.severity,
-                "pid": pid,
-                "ppid": ppid,
-                "ns_pid": ns_pid,
-                "lineage_id": lineage_id,
-                "parent_lineage_id": parent_lineage_id,
-                "comm": comm,
-                "binary_path": binary_path,
-                "cmdline": entry.cmdline,
-                "killed": False,
-                "action": rule.action,
-                "timestamp": time.time()
-            }
+    # Rule matching (an operator-trusted lineage is logged, never alerted/enforced)
+    matched = False
+    if not lineage_trusted:
+        for rule in rules:
+            if match_rule(entry, rule):
+                matched = True
+                entry.rule_matched = rule.id
+                entry.flags |= LF_SUSPICIOUS
+                effective_action = rule.action
+                killed = False
+                tags = list(rule.tags)
 
-            entry.alerts.append(alert)
-            telemetry_buffer.append(alert)
-            dispatch_telemetry(alert)
+                # Execute action first, so the telemetry reflects the real outcome.
+                if ENFORCEMENT_MODE == "learn":
+                    effective_action = "LOG"
+                    tags.append("learn-mode")
+                    print(f"[-] LEARN MODE (no enforcement): {rule.name} -> PID {pid}")
+                elif (entry.flags & LF_TRUSTED) and not (rule.flags & RF_CMDLINE):
+                    # Trusted binary: exempt from identity (binary-name) rules only.
+                    # Command-line behaviour rules still enforce, because attackers
+                    # abuse trusted tools (bash, python, curl).
+                    effective_action = "LOG"
+                    tags.append("trusted-binary")
+                    print(f"[-] TRUSTED BINARY (no enforcement): {rule.name} -> PID {pid} ({binary_path})")
+                elif rule.action == "KILL":
+                    killed = kill_process(pid, entry, rule) > 0
+                elif rule.action == "BLOCK":
+                    killed = block_lineage(lineage_id, rule) > 0
+                elif rule.action == "QUARANTINE":
+                    killed = quarantine_lineage(lineage_id, entry, rule) > 0
 
-            with stats_lock:
-                stats["alerts"] += 1
-
-            # Execute action (learn mode downgrades enforcement to logging)
-            if ENFORCEMENT_MODE == "learn":
-                alert["action"] = "LOG"
-                alert["tags"] = list(set((alert.get("tags") or []) + ["learn-mode"]))
-                entry.alerts[-1]["action"] = "LOG"
-                print(f"[-] LEARN MODE (no enforcement): {rule.name} -> PID {pid}")
-            elif (entry.flags & LF_TRUSTED) and not (rule.flags & RF_CMDLINE):
-                # Trusted binary: exempt from identity (binary-name) rules only.
-                # Command-line behaviour rules still enforce, because attackers
-                # abuse trusted tools (bash, python, curl).
-                alert["action"] = "LOG"
-                alert["tags"] = list(set((alert.get("tags") or []) + ["trusted-binary"]))
-                entry.alerts[-1]["action"] = "LOG"
-                print(f"[-] TRUSTED BINARY (no enforcement): {rule.name} -> PID {pid} ({binary_path})")
-            elif rule.action == "KILL":
-                kill_process(pid, entry, rule)
-            elif rule.action == "BLOCK":
-                block_lineage(lineage_id, rule)
-            elif rule.action == "QUARANTINE":
-                quarantine_lineage(lineage_id, entry, rule)
-
-            print(f"[!] RULE MATCH: {rule.name} (ID:{rule.id}) -> PID {pid} ({comm}) Lineage:{lineage_id:#x}")
-            break
-    else:
+                alert = {
+                    "type": "EXEC_THREAT",
+                    "rule_id": rule.id,
+                    "rule_name": rule.name,
+                    "severity": rule.severity,
+                    "mitre": list(rule.mitre),
+                    "tags": list(dict.fromkeys(tags)),
+                    "pid": pid,
+                    "ppid": ppid,
+                    "ns_pid": ns_pid,
+                    "uid": uid,
+                    "lineage_id": lineage_id,
+                    "parent_lineage_id": parent_lineage_id,
+                    "comm": comm,
+                    "binary": binary_path,
+                    "binary_path": binary_path,
+                    "cmdline": entry.cmdline,
+                    "killed": bool(killed),
+                    "action": effective_action,
+                    "timestamp": time.time()
+                }
+                entry.alerts.append(alert)
+                telemetry_buffer.append(alert)
+                dispatch_telemetry(alert)
+                with stats_lock:
+                    stats["alerts"] += 1
+                print(f"[!] RULE MATCH: {rule.name} (ID:{rule.id}) -> PID {pid} ({comm}) "
+                      f"Lineage:{lineage_id:#x} action={effective_action} killed={bool(killed)}")
+                break
+    if not matched:
         # No rule matched - log normal execution
         log_entry = {
             "type": "EXEC_LOG",
@@ -973,12 +1068,16 @@ def handle_exec_event(event_dict: dict):
             "lineage_id": lineage_id,
             "parent_lineage_id": parent_lineage_id,
             "comm": comm,
+            "uid": uid,
+            "binary": binary_path,
             "binary_path": binary_path,
             "cmdline": entry.cmdline,
             "killed": False,
             "action": "LOG",
             "timestamp": time.time()
         }
+        if lineage_trusted:
+            log_entry["tags"] = ["trusted-lineage"]
         telemetry_buffer.append(log_entry)
         dispatch_telemetry(log_entry)
 
@@ -993,15 +1092,24 @@ def handle_conn_event(event_dict: dict):
     comm = event.comm.decode('utf-8', 'replace').strip()
     daddr = event.daddr
     dport = event.dport
+    family = int(getattr(event, "family", 2) or 2)
 
     # Task 5: Convert network byte order to host byte order
     # Kernel stores dport in network byte order (big-endian)
     dport = socket.ntohs(dport)
-    # Convert daddr from network byte order (uint32) to dotted IP string
-    try:
-        daddr_str = socket.inet_ntoa(struct.pack("!I", daddr))
-    except Exception:
-        daddr_str = str(daddr)
+    daddr6 = getattr(event, "daddr6", None)
+    if family == socket.AF_INET6:
+        try:
+            raw = bytes.fromhex(daddr6) if isinstance(daddr6, str) else (daddr6 or b"")
+            daddr_str = socket.inet_ntop(socket.AF_INET6, raw[:16])
+        except (ValueError, OSError):
+            daddr_str = str(daddr6)
+    else:
+        # Convert daddr from network byte order (uint32) to dotted IP string
+        try:
+            daddr_str = socket.inet_ntoa(struct.pack("!I", daddr))
+        except Exception:
+            daddr_str = str(daddr)
 
     with stats_lock:
         stats["conn_events"] += 1
@@ -1012,7 +1120,9 @@ def handle_conn_event(event_dict: dict):
 
     # Check rules for network
     entry = lineage_tree.get(pid)
-    if entry:
+    lineage_trusted = bool(entry and (
+        lineage_id in trusted_lineages or entry.parent_lineage_id in trusted_lineages))
+    if entry and not lineage_trusted:
         for rule in rules:
             if rule.flags & RF_NETWORK and match_rule(entry, rule):
                 alert = {
@@ -1020,13 +1130,20 @@ def handle_conn_event(event_dict: dict):
                     "rule_id": rule.id,
                     "rule_name": rule.name,
                     "severity": rule.severity,
+                    "mitre": list(rule.mitre),
+                    "tags": list(rule.tags),
                     "pid": pid,
                     "ns_pid": ns_pid,
                     "lineage_id": lineage_id,
+                    "parent_lineage_id": entry.parent_lineage_id,
                     "comm": comm,
+                    "binary": entry.binary_path,
+                    "binary_path": entry.binary_path,
+                    "cmdline": entry.cmdline,
                     "daddr": daddr,
-                    "dport": dport,
                     "daddr_str": daddr_str,
+                    "family": family,
+                    "dport": dport,
                     "killed": False,
                     "action": rule.action,
                     "timestamp": time.time()
@@ -1037,8 +1154,61 @@ def handle_conn_event(event_dict: dict):
                     stats["alerts"] += 1
                 break
 
+_O_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+# Reads that are sensitive; writes that are sensitive. Exact/prefix/boundary
+# matching avoids substring false positives such as /tmp/shadow.log.
+_SENSITIVE_READ_EXACT = {"/etc/shadow", "/etc/gshadow", "/etc/sudoers",
+                         "/etc/ld.so.preload"}
+_SENSITIVE_READ_PREFIX = ("/etc/sudoers.d/", "/root/.ssh/")
+_SENSITIVE_READ_FILE_PREFIX = ("/etc/ssh/ssh_host_",)
+_SENSITIVE_READ_KEY_SUFFIX = ("/.ssh/id_rsa", "/.ssh/id_ed25519",
+                              "/.ssh/id_ecdsa", "/.ssh/id_dsa")
+_SENSITIVE_WRITE_PREFIX = ("/etc/passwd", "/etc/group", "/etc/shadow",
+                           "/etc/gshadow", "/etc/sudoers", "/etc/ssh/sshd_config",
+                           "/etc/ssh/ssh_config", "/etc/cron", "/var/spool/cron",
+                           "/etc/crontab",
+                           "/etc/systemd/", "/etc/modprobe.d/", "/etc/modules-load.d/",
+                           "/etc/ld.so.preload", "/etc/pam.d/", "/etc/init.d/",
+                           "/etc/anacrontab")
+_AUTH_READ_COMMS = {"sshd", "su", "sudo", "passwd", "login", "cron", "crond",
+                    "unix_chkpwd", "chpasswd", "useradd", "usermod", "vipw",
+                    "systemd", "systemd-logind"}
+
+
+def _path_under(path: str, prefix: str) -> bool:
+    p = prefix.rstrip("/")
+    return path == p or path.startswith(p + "/")
+
+
+def _sensitive_file_reason(path: str, flags: int, comm: str):
+    """Return (kind, reason) for a sensitive access, else None."""
+    write = bool(flags & _O_WRITE_FLAGS)
+    if write:
+        for prefix in _SENSITIVE_WRITE_PREFIX:
+            if _path_under(path, prefix):
+                return ("write", f"Sensitive File Modification: {path}")
+        if path.endswith("/.ssh/authorized_keys") or path.endswith("/.ssh/config"):
+            return ("write", f"SSH Authorized Keys/Config Modification: {path}")
+        return None
+    if comm in _AUTH_READ_COMMS:
+        return None  # auth/PAM helpers legitimately read these on every login
+    if path in _SENSITIVE_READ_EXACT:
+        return ("read", f"Sensitive File Access: {path}")
+    for prefix in _SENSITIVE_READ_PREFIX:
+        if _path_under(path, prefix):
+            return ("read", f"Sensitive File Access: {path}")
+    for prefix in _SENSITIVE_READ_FILE_PREFIX:
+        if path.startswith(prefix):
+            return ("read", f"Sensitive File Access: {path}")
+    for suffix in _SENSITIVE_READ_KEY_SUFFIX:
+        if path.endswith(suffix):
+            return ("read", f"SSH Private Key Access: {path}")
+    return None
+
+
 def handle_file_event(event_dict: dict):
-    """Handle file access event from loader"""
+    """Handle sensitive file access from the kernel filter."""
     global stats
     event = _make_ns_for_event(event_dict)
 
@@ -1047,35 +1217,79 @@ def handle_file_event(event_dict: dict):
     lineage_id = event.lineage_id
     comm = event.comm.decode('utf-8', 'replace').strip()
     path = event.path.decode('utf-8', 'replace').strip()
-    flags = event.flags
+    try:
+        flags = int(event.flags or 0)
+    except (TypeError, ValueError):
+        flags = 0
 
     with stats_lock:
         stats["file_events"] += 1
 
-    # Check for sensitive file access
-    sensitive_paths = ["/etc/shadow", "/etc/passwd", "/etc/sudoers", "/root/.ssh", "/home/*/.ssh"]
-    for sp in sensitive_paths:
-        if sp.replace("*", "") in path:
-            alert = {
-                "type": "FILE_THREAT",
-                "rule_id": "SENSITIVE_FILE",
-                "rule_name": f"Sensitive File Access: {path}",
-                "severity": "HIGH",
-                "pid": pid,
-                "ns_pid": ns_pid,
-                "lineage_id": lineage_id,
-                "comm": comm,
-                "path": path,
-                "flags": flags,
-                "killed": False,
-                "action": "ALERT",
-                "timestamp": time.time()
-            }
-            telemetry_buffer.append(alert)
-            dispatch_telemetry(alert)
-            with stats_lock:
-                stats["alerts"] += 1
-            break
+    entry = lineage_tree.get(pid)
+    parent_lid = entry.parent_lineage_id if entry else 0
+    if lineage_id in trusted_lineages or parent_lid in trusted_lineages:
+        return
+
+    sensitive = _sensitive_file_reason(path, flags, comm)
+    rule = None
+    if flags & _O_WRITE_FLAGS:
+        for candidate in rules:
+            if not (candidate.flags & RF_FILE_WRITE) or not candidate.pattern:
+                continue
+            if candidate.compiled_pattern and candidate.compiled_pattern.search(path):
+                rule = candidate
+                break
+    if rule is None and sensitive is None:
+        return
+
+    if rule is not None:
+        rule_id, rule_name = rule.id, rule.name
+        severity, action = rule.severity, rule.action
+        mitre, tags = list(rule.mitre), list(rule.tags)
+    else:
+        kind, reason = sensitive
+        rule_id = "SENSITIVE_FILE_WRITE" if kind == "write" else "SENSITIVE_FILE_READ"
+        rule_name, severity, action, mitre, tags = reason, "HIGH", "ALERT", [], []
+
+    effective_action = action
+    killed = False
+    if ENFORCEMENT_MODE == "learn":
+        effective_action = "LOG"
+        tags.append("learn-mode")
+    elif (entry and (entry.flags & LF_TRUSTED)) and rule is not None:
+        effective_action = "LOG"
+        tags.append("trusted-binary")
+    elif action == "KILL" and entry is not None:
+        killed = kill_process(pid, entry, rule) > 0
+    elif action == "BLOCK" and entry is not None:
+        killed = block_lineage(lineage_id, rule) > 0
+    elif action == "QUARANTINE" and entry is not None:
+        killed = quarantine_lineage(lineage_id, entry, rule) > 0
+
+    alert = {
+        "type": "FILE_THREAT",
+        "rule_id": rule_id,
+        "rule_name": rule_name,
+        "severity": severity,
+        "mitre": mitre,
+        "tags": list(dict.fromkeys(tags)),
+        "pid": pid,
+        "ns_pid": ns_pid,
+        "lineage_id": lineage_id,
+        "parent_lineage_id": parent_lid,
+        "comm": comm,
+        "binary": entry.binary_path if entry else "",
+        "cmdline": entry.cmdline if entry else "",
+        "path": path,
+        "flags": flags,
+        "killed": bool(killed),
+        "action": effective_action,
+        "timestamp": time.time()
+    }
+    telemetry_buffer.append(alert)
+    dispatch_telemetry(alert)
+    with stats_lock:
+        stats["alerts"] += 1
 
 def handle_alert_event(event_dict: dict):
     """Handle alert from eBPF (blocked lineage, etc.)"""
@@ -1105,28 +1319,8 @@ def handle_alert_event(event_dict: dict):
     print(f"[!] KERNEL ALERT: {alert['tag']} lineage={alert['lineage_id']} pid={event.pid} comm={event.comm.decode('utf-8','replace')} killed={killed}")
 
 def kill_process(pid: int, entry: LineageEntry, rule: Rule):
-    """Kill process and all children in lineage"""
-    try:
-        # Kill the process
-        _kill_if_same_process(pid, entry)
-
-        # Kill all children in lineage tree
-        killed_pids = [pid]
-        for child_pid in entry.children:
-            child_entry = lineage_tree.get(child_pid)
-            if child_entry and _kill_if_same_process(child_pid, child_entry):
-                killed_pids.append(child_pid)
-
-        # Block entire lineage
-        block_lineage(entry.lineage_id, rule)
-
-        with stats_lock:
-            stats["killed"] += 1 + len(killed_pids) - 1
-
-        print(f"[!] KILLED lineage {entry.lineage_id:#x}: PID {pid} + {len(killed_pids)-1} children")
-
-    except Exception as e:
-        print(f"[-] Kill failed: {e}")
+    """Kill the offending process and its subtree, then block that subtree."""
+    return block_lineage(entry.lineage_id, rule)
 
 def _lineage_subtree(root_id: int) -> Set[int]:
     """Every lineage ID that descends from root_id (including root_id)."""
@@ -1144,24 +1338,35 @@ def block_lineage(lineage_id: int, rule: Rule):
     """Block a lineage and all of its descendants (kernel map + live processes)."""
     global blocked_lineages
     ids = _lineage_subtree(lineage_id)
+    ids |= _blocked_roots.get(lineage_id, set())
+    added = ids - blocked_lineages
     for lid in ids:
         blocked_lineages.add(lid)
-        if DRY_RUN:
-            print(f"[dry-run] would block lineage {lid:#x} in the kernel map")
-            continue
-        try:
-            loader.block(lid)
-        except Exception as e:
-            print(f"[-] Failed to update blocked_lineages map: {e}")
+        if lid in added:
+            if DRY_RUN:
+                print(f"[dry-run] would block lineage {lid:#x} in the kernel map")
+                continue
+            try:
+                loader.block(lid)
+            except Exception as e:
+                print(f"[-] Failed to update blocked_lineages map: {e}")
+    _blocked_roots[lineage_id] = ids
 
+    killed = 0
     for pid, entry in list(lineage_tree.items()):
         if entry.lineage_id in ids and not entry.exited:
-            _kill_if_same_process(pid, entry)
+            if _kill_if_same_process(pid, entry):
+                killed += 1
 
     with stats_lock:
-        stats["blocked_lineages"] += 1
+        stats["blocked_lineages"] += len(added)
+        stats["killed"] += killed
 
-    print(f"[!] BLOCKED lineage {lineage_id:#x} (+{len(ids) - 1} descendants) (Rule: {rule.name})")
+    if added or killed:
+        save_lineage_db()
+    print(f"[!] BLOCKED lineage {lineage_id:#x} (+{len(ids) - 1} descendants, "
+          f"{killed} killed) (Rule: {rule.name})")
+    return killed
 
 def unblock_lineage(lineage_id: int):
     """Lift an operator block from the kernel map and the userspace set.
@@ -1170,25 +1375,31 @@ def unblock_lineage(lineage_id: int):
     hits, so this must always be available and idempotent.
     """
     global blocked_lineages
-    if lineage_id not in blocked_lineages:
+    ids = set(_blocked_roots.pop(lineage_id, set())) | _lineage_subtree(lineage_id)
+    ids &= blocked_lineages
+    if lineage_id not in blocked_lineages and not ids:
         return
-    blocked_lineages.discard(lineage_id)
-    if DRY_RUN:
-        print(f"[dry-run] would clear lineage {lineage_id:#x} from the kernel map")
-    else:
-        try:
-            loader.unblock(lineage_id)
-        except Exception as e:
-            print(f"[-] Failed to clear blocked_lineages map: {e}")
+    for lid in sorted(ids):
+        blocked_lineages.discard(lid)
+        if DRY_RUN:
+            print(f"[dry-run] would clear lineage {lid:#x} from the kernel map")
+        else:
+            try:
+                loader.unblock(lid)
+            except Exception as e:
+                print(f"[-] Failed to clear blocked_lineages map: {e}")
     with stats_lock:
-        stats["blocked_lineages"] = max(0, stats["blocked_lineages"] - 1)
+        stats["blocked_lineages"] = max(0, stats["blocked_lineages"] - len(ids))
+    save_lineage_db()
     print(f"[*] UNBLOCKED lineage {lineage_id:#x}")
 
 def quarantine_lineage(lineage_id: int, entry: LineageEntry, rule: Rule):
     """Quarantine lineage - restrict network, file access"""
-    # Implementation: could use cgroups, network namespace isolation, etc.
-    block_lineage(lineage_id, rule)
+    # Current implementation is the same safe primitive as block: kill/deny the
+    # subtree. A real cgroup/network isolation backend can replace this later.
+    killed = block_lineage(lineage_id, rule)
     print(f"[!] QUARANTINED lineage {lineage_id:#x}")
+    return killed
 
 def periodic_save():
     """Periodically save lineage DB"""
@@ -1206,29 +1417,6 @@ def print_stats():
                   f"file={stats['file_events']} alerts={stats['alerts']} "
                   f"killed={stats['killed']} blocked_lineages={stats['blocked_lineages']} "
                   f"uptime={uptime}s lineages={len(lineage_by_id)}")
-
-def check_anomalies():
-    """Periodic anomaly detection: DNS entropy, data volume, ICMP
-
-    Note: The following checks are disabled until the loader exposes the
-    corresponding BPF maps (dns_queries, data_volume). Once available,
-    implement per-PID DNS query counting with 60s window reset, data volume
-    tracking (bytes not calls), and ICMP covert channel detection.
-    """
-    import math
-    from collections import Counter
-
-    DNS_ENTROPY_THRESHOLD = 3.5  # bits per char
-    DNS_LENGTH_THRESHOLD = 50    # subdomain length
-    DNS_RATE_THRESHOLD = 100     # queries per minute
-    DATA_VOLUME_THRESHOLD = 100 * 1024 * 1024  # 100 MB
-
-    while running:
-        time.sleep(60)  # Check every minute
-
-        # TODO: Implement when loader exposes dns_queries and data_volume maps
-        # For now, these checks are skipped
-
 
 def sweep_lineage_tree():
     """Mark vanished processes exited, evict old exited entries, and enforce size caps."""
@@ -1264,6 +1452,16 @@ def sweep_lineage_tree():
                 continue
             del lineage_by_id[lid]
             over -= 1
+
+
+def _sweep_loop():
+    """Run the eviction sweep periodically (the sweep itself is one-shot)."""
+    while running:
+        time.sleep(10)
+        try:
+            sweep_lineage_tree()
+        except Exception as e:
+            print(f"[-] lineage sweep failed: {e}")
 
 
 def signal_handler(sig, frame):
@@ -1312,8 +1510,7 @@ def main():
     threading.Thread(target=_sync_poller, daemon=True).start()
     threading.Thread(target=periodic_save, daemon=True).start()
     threading.Thread(target=print_stats, daemon=True).start()
-    threading.Thread(target=check_anomalies, daemon=True).start()
-    threading.Thread(target=sweep_lineage_tree, daemon=True).start()
+    threading.Thread(target=_sweep_loop, daemon=True).start()
 
     # Setup signal handlers
     signal.signal(signal.SIGINT, signal_handler)

@@ -10,6 +10,7 @@ import sys
 import types
 import tempfile
 import time
+from dataclasses import asdict
 
 # Stub bcc so agent imports
 _bcc = types.ModuleType("bcc"); _bcc.BPF = object
@@ -109,7 +110,7 @@ def test_lineage_inheritance():
     print(f"  ✓ Root lineage: {root.lineage_id:#x}")
     print(f"  ✓ Child1 lineage: {child1.lineage_id:#x} (parent: {child1.parent_lineage_id:#x})")
     print(f"  ✓ Child2 lineage: {child2.lineage_id:#x} (parent: {child2.parent_lineage_id:#x})")
-    print(f"  ✓ Tree depth: 3 levels")
+    print("  ✓ Tree depth: 3 levels")
 
 
 def test_rule_matching():
@@ -187,7 +188,7 @@ def test_rule_matching():
             print(f"  ✗ Unexpected match: {rule.name} (ID:{rule.id})")
             break
     assert not matched, "Benign command should not match any rule"
-    print(f"  ✓ Benign command correctly ignored")
+    print("  ✓ Benign command correctly ignored")
 
 
 def test_lineage_blocking():
@@ -260,19 +261,12 @@ def test_trusted_binary_verification():
     # Add a fake hash to trusted
     A.trusted_hashes.add("a1b2c3d4e5f6789012345678901234567890abcdef1234567890abcdef123456")
 
-    entry = A.LineageEntry(
-        lineage_id=0x1000, parent_lineage_id=0, pid=300, ppid=1,
-        uid=0, gid=0, ns_pid=300,
-        comm="bash", binary_path="/bin/bash", cmdline="bash",
-        exec_timestamp=time.time(), flags=A.LF_ROOT
-    )
-
     binary_hash = A.hash_binary("/bin/bash")
     is_trusted = binary_hash in A.trusted_hashes
 
     print(f"  Binary hash: {binary_hash[:16]}...")
     print(f"  Is trusted: {is_trusted}")
-    print(f"  ✓ Trusted binary verification works")
+    print("  ✓ Trusted binary verification works")
 
 
 def test_persistence():
@@ -283,8 +277,8 @@ def test_persistence():
 
     # Save
     data = {
-        "lineages": {str(k): A.asdict(v) for k, v in A.lineage_tree.items()},
-        "lineage_by_id": {str(k): A.asdict(v) for k, v in A.lineage_by_id.items()},
+        "lineages": {str(k): asdict(v) for k, v in A.lineage_tree.items()},
+        "lineage_by_id": {str(k): asdict(v) for k, v in A.lineage_by_id.items()},
         "blocked_lineages": list(A.blocked_lineages),
         "saved_at": time.time()
     }
@@ -303,8 +297,8 @@ def test_persistence():
 
     # Save again
     data = {
-        "lineages": {str(k): A.asdict(v) for k, v in A.lineage_tree.items()},
-        "lineage_by_id": {str(k): A.asdict(v) for k, v in A.lineage_by_id.items()},
+        "lineages": {str(k): asdict(v) for k, v in A.lineage_tree.items()},
+        "lineage_by_id": {str(k): asdict(v) for k, v in A.lineage_by_id.items()},
         "blocked_lineages": list(A.blocked_lineages),
         "saved_at": time.time()
     }
@@ -407,7 +401,7 @@ def test_e2e_simulation():
         is_blocked = e.lineage_id in A.blocked_lineages or e.parent_lineage_id in A.blocked_lineages
         assert is_blocked, f"Process {e.pid} ({e.comm}) should be blocked"
     print(f"  ✓ Entire attack lineage blocked ({len(A.blocked_lineages)} lineage IDs)")
-    print(f"  ✓ Kernel LSM will block grandchildren at exec time")
+    print("  ✓ Kernel LSM will block grandchildren at exec time")
 
 
 def run_all_tests():

@@ -5,6 +5,17 @@ patch on a **real kernel**, not just the verifier. Earlier attempts could not ru
 it: the phone's Android/proot kernel has no BTF, no BPF LSM and no `CAP_BPF`, and
 GitHub-hosted runners observe no events from the tracepoints.
 
+> **Historical record — updated through 2026-12-24.** The results below were
+> captured against the object at that time. The current object has since dropped
+> `lsm/file_open` and `sys_enter_sendmsg` (and their maps), added
+> `sys_exit_execveat` and `protected_pids`, filters sensitive paths in
+> `openat/openat2`, and filters localhost connects. The selftest now enumerates
+> whatever programs are in the object, so the "22 checks" list below names the
+> old program set; rerun `make kernel-test` on a BTF kernel booted with
+> `lsm=...,bpf` to verify the current object. No live kernel load was run in the
+> recent overhaul environment (no passwordless sudo there); the object built and
+> passed `make verify` only.
+
 ## Environment
 
 | | |

@@ -2,6 +2,7 @@
 Description=Project SENTINEL — eBPF Agent (requires kernel access)
 After=network-online.target sentinel-hub.service
 Wants=network-online.target sentinel-hub.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -10,18 +11,25 @@ Group=root
 WorkingDirectory=/opt/sentinel
 EnvironmentFile=-/etc/sentinel/sentinel.env
 # Tracepoints attach through tracefs; some minimal/VM installs never mount it.
-ExecStartPre=/bin/sh -c 'test -d /sys/kernel/tracing/events || test -d /sys/kernel/debug/tracing/events || mkdir -p /sys/kernel/tracing 2>/dev/null; test -d /sys/kernel/tracing/events || mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true'
+ExecStartPre=/bin/sh -c 'if [ ! -d /sys/kernel/tracing/events ] && [ ! -d /sys/kernel/debug/tracing/events ]; then mkdir -p /sys/kernel/tracing /sys/kernel/debug 2>/dev/null || true; mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true; fi'
 ExecStart=/opt/sentinel/.venv/bin/python agent/sentinel_lineage_agent.py
 Restart=always
 RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65535
 StandardOutput=journal
 StandardError=journal
 
 # ─── eBPF needs kernel access: runs as root, minimal hardening ───
+# Do NOT add ProtectKernelTunables=/ProtectControlGroups=/ProtectKernelModules=
+# or a non-root User=: the loader needs to load BPF programs, attach LSM/
+# tracepoint hooks, mount tracefs and update BPF maps.
 NoNewPrivileges=no
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
+# /var/lib/sentinel holds agent_state.json; /sys is needed for tracefs mounts,
+# BTF and BPF/LSM attachment.
 ReadWritePaths=/var/lib/sentinel /sys
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
 

@@ -26,8 +26,26 @@
 #ifndef AF_INET
 #define AF_INET 2
 #endif
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
 #ifndef AT_FDCWD
 #define AT_FDCWD -100
+#endif
+#ifndef O_WRONLY
+#define O_WRONLY 1
+#endif
+#ifndef O_RDWR
+#define O_RDWR 2
+#endif
+#ifndef O_CREAT
+#define O_CREAT 64
+#endif
+#ifndef O_TRUNC
+#define O_TRUNC 512
+#endif
+#ifndef O_APPEND
+#define O_APPEND 1024
 #endif
 
 struct lineage_entry_t {
@@ -54,6 +72,7 @@ struct conn_event_t {
     u16 dport;
     u16 family;
     u64 lineage_id;
+    u8 daddr6[16];
 };
 
 struct file_event_t {
@@ -87,19 +106,6 @@ struct proc_event_t {
     char comm[16];
     char filename[MAX_PATH_LEN];
     char cmdline[512];
-};
-
-struct icmp_event_t {
-    u32 pid;
-    u32 ns_pid;
-    char comm[16];
-    u32 type;
-    u32 code;
-    u32 daddr;
-    u16 id;
-    u16 seq;
-    u32 data_len;
-    u64 lineage_id;
 };
 
 enum lineage_flags {
@@ -156,19 +162,15 @@ struct {
     __type(value, u8);
 } blocked_lineages SEC(".maps");
 
+// PIDs the task_kill LSM must shield (the sentinel agent itself). Keyed by pid
+// so trusting a common binary (bash/python3) does not make its processes
+// unkillable by an administrator.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 10240);
+    __uint(max_entries, 64);
     __type(key, u32);
-    __type(value, u64);
-} dns_queries SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 10240);
-    __type(key, u32);
-    __type(value, u64);
-} data_volume SEC(".maps");
+    __type(value, u8);
+} protected_pids SEC(".maps");
 
 // Ring buffers
 struct {
@@ -390,8 +392,6 @@ static __always_inline int handle_exec(const char *filename, const char *const *
     // Children of a blocked lineage die at exec. The child's own ID is blocked too,
     // so the block follows the whole descendant chain, not just one generation.
     if (is_lineage_blocked(parent_lineage_id)) {
-        u8 one = 1;
-        bpf_map_update_elem(&blocked_lineages, &lineage_id, &one, BPF_ANY);
         bpf_send_signal(SIGKILL);
         emit_blocked_alert(s, lineage_id, pid, ns_pid, ts, "BLOCKED_LINEAGE", 16);
         return 0;
@@ -446,7 +446,7 @@ int BPF_PROG(bprm_check_security_lsm, struct linux_binprm *bprm) {
     struct scratch_t *s = get_scratch();
     if (!s) return -EPERM;
     bpf_probe_read_kernel_str(s->entry.binary_path, MAX_PATH_LEN, BPF_CORE_READ(bprm, filename));
-    emit_blocked_alert(s, parent->lineage_id, pid, pid, bpf_ktime_get_ns(), "BLOCKED_LINEAGE_LSM", 20);
+    emit_blocked_alert(s, parent->lineage_id, pid, get_ns_pid(task), bpf_ktime_get_ns(), "BLOCKED_LINEAGE_LSM", 20);
     return -EPERM;
 }
 
@@ -454,41 +454,10 @@ SEC("lsm/task_kill")
 int BPF_PROG(task_kill_lsm, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred) {
     if (sig == 0) return 0;   // kill(pid, 0) is only an existence probe
     u32 pid = BPF_CORE_READ(p, tgid);
-    struct lineage_entry_t *entry = bpf_map_lookup_elem(&lineage_map, &pid);
-    if (!entry) return 0;
-
-    if (entry->flags & LINEAGE_FLAG_TRUSTED) {
-        u32 sender_pid = bpf_get_current_pid_tgid() >> 32;
-        if (sender_pid == pid || sender_pid == 1) return 0;   // self, or init/systemd stopping a service
-        struct lineage_entry_t *sender = bpf_map_lookup_elem(&lineage_map, &sender_pid);
-        if (!sender || !(sender->flags & LINEAGE_FLAG_TRUSTED))
-            return -EPERM;
-    }
-    return 0;
-}
-
-static __always_inline void fill_file_path(char *dst, struct file *file) {
-    const unsigned char *name = BPF_CORE_READ(file, f_path.dentry, d_name.name);
-    bpf_probe_read_kernel_str(dst, MAX_PATH_LEN, name);
-}
-
-SEC("lsm/file_open")
-int BPF_PROG(file_open_lsm, struct file *file) {
-    u32 pid = bpf_get_current_pid_tgid() >> 32;
-    struct lineage_entry_t *entry = bpf_map_lookup_elem(&lineage_map, &pid);
-    if (!entry) return 0;
-    struct scratch_t *s = get_scratch();
-    if (!s) return 0;
-
-    struct file_event_t *f = &s->fe;
-    f->pid = pid;
-    f->ns_pid = entry->ns_pid;
-    f->lineage_id = entry->lineage_id;
-    f->flags = BPF_CORE_READ(file, f_flags);
-    bpf_get_current_comm(&f->comm, sizeof(f->comm));
-    fill_file_path(f->path, file);
-    RB_OUT(file_events, f, sizeof(*f), DROP_FILE);
-    return 0;
+    if (!bpf_map_lookup_elem(&protected_pids, &pid)) return 0;
+    u32 sender_pid = bpf_get_current_pid_tgid() >> 32;
+    if (sender_pid == pid || sender_pid == 1) return 0;   // self, or init/systemd stopping a service
+    return -EPERM;
 }
 
 SEC("tracepoint/syscalls/sys_enter_connect")
@@ -496,7 +465,7 @@ int trace_connect(struct trace_event_raw_sys_enter *ctx) {
     const struct sockaddr *uservaddr = (const struct sockaddr *)ctx->args[1];
     u16 family = 0;
     bpf_probe_read_user(&family, sizeof(family), &uservaddr->sa_family);
-    if (family != AF_INET) return 0;
+    if (family != AF_INET && family != AF_INET6) return 0;
 
     u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct lineage_entry_t *entry = bpf_map_lookup_elem(&lineage_map, &pid);
@@ -504,43 +473,124 @@ int trace_connect(struct trace_event_raw_sys_enter *ctx) {
     struct scratch_t *s = get_scratch();
     if (!s) return 0;
 
-    const struct sockaddr_in *addr = (const struct sockaddr_in *)uservaddr;
     struct conn_event_t *c = &s->ce;
     c->pid = pid;
     c->ns_pid = entry->ns_pid;
     c->lineage_id = entry->lineage_id;
-    bpf_get_current_comm(&c->comm, sizeof(c->comm));
-    bpf_probe_read_user(&c->daddr, sizeof(c->daddr), &addr->sin_addr.s_addr);
-    bpf_probe_read_user(&c->dport, sizeof(c->dport), &addr->sin_port);
     c->family = family;
+    bpf_get_current_comm(&c->comm, sizeof(c->comm));
+
+    if (family == AF_INET) {
+        const struct sockaddr_in *addr = (const struct sockaddr_in *)uservaddr;
+        bpf_probe_read_user(&c->daddr, sizeof(c->daddr), &addr->sin_addr.s_addr);
+        bpf_probe_read_user(&c->dport, sizeof(c->dport), &addr->sin_port);
+        __builtin_memset(c->daddr6, 0, sizeof(c->daddr6));
+        if ((c->daddr & 0xFF) == 127) return 0;   // localhost traffic is noise
+    } else {
+        const struct sockaddr_in6 *addr6 = (const struct sockaddr_in6 *)uservaddr;
+        c->daddr = 0;
+        bpf_probe_read_user(&c->daddr6, sizeof(c->daddr6), &addr6->sin6_addr.in6_u.u6_addr8);
+        bpf_probe_read_user(&c->dport, sizeof(c->dport), &addr6->sin6_port);
+        int loopback = 1;
+        #pragma unroll
+        for (int i = 0; i < 15; i++) {
+            if (c->daddr6[i] != 0) loopback = 0;
+        }
+        if (loopback && c->daddr6[15] == 1) return 0;   // ::1
+    }
+
     RB_OUT(conn_events, c, sizeof(*c), DROP_CONN);
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_openat")
-int trace_openat(struct trace_event_raw_sys_enter *ctx) {
-    u32 pid = bpf_get_current_pid_tgid() >> 32;
+static __always_inline int path_has_prefix(const char *path, const char *prefix) {
+    #pragma unroll
+    for (int i = 0; i < 32; i++) {
+        char c = prefix[i];
+        if (c == 0) return 1;
+        if (path[i] != c) return 0;
+    }
+    return 1;
+}
+
+// Emit file events only for sensitive paths. Emitting every open() on a busy
+// web server floods the ring buffer and burns CPU for no detection value.
+static __always_inline int _write_flags(int flags) {
+    return flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND);
+}
+
+static __always_inline int is_sensitive_path(const char *p, int write) {
+    if (write) {
+        if (path_has_prefix(p, "/etc/passwd") ||
+            path_has_prefix(p, "/etc/group") ||
+            path_has_prefix(p, "/etc/shadow") ||
+            path_has_prefix(p, "/etc/gshadow") ||
+            path_has_prefix(p, "/etc/sudoers") ||
+            path_has_prefix(p, "/etc/crontab") ||
+            path_has_prefix(p, "/etc/cron") ||
+            path_has_prefix(p, "/var/spool/cron") ||
+            path_has_prefix(p, "/etc/systemd/") ||
+            path_has_prefix(p, "/etc/ssh/sshd_config") ||
+            path_has_prefix(p, "/etc/ssh/ssh_config") ||
+            path_has_prefix(p, "/etc/ssh/ssh_host_") ||
+            path_has_prefix(p, "/etc/modprobe.d/") ||
+            path_has_prefix(p, "/etc/modules-load.d/") ||
+            path_has_prefix(p, "/etc/ld.so.preload") ||
+            path_has_prefix(p, "/etc/pam.d/") ||
+            path_has_prefix(p, "/etc/init.d/") ||
+            path_has_prefix(p, "/boot/") ||
+            path_has_prefix(p, "/root/.ssh/"))
+            return 1;
+        return 0;
+    }
+    if (path_has_prefix(p, "/etc/shadow") ||
+        path_has_prefix(p, "/etc/gshadow") ||
+        path_has_prefix(p, "/etc/sudoers") ||
+        path_has_prefix(p, "/etc/ld.so.preload") ||
+        path_has_prefix(p, "/etc/ssh/ssh_host_") ||
+        path_has_prefix(p, "/root/.ssh/"))
+        return 1;
+    return 0;
+}
+
+static __always_inline int handle_openat(const char *filename, int flags) {
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    u32 pid = pid_tgid >> 32;
     struct lineage_entry_t *entry = bpf_map_lookup_elem(&lineage_map, &pid);
     if (!entry) return 0;
     struct scratch_t *s = get_scratch();
     if (!s) return 0;
 
     struct file_event_t *f = &s->fe;
+    long n = bpf_probe_read_user_str(f->path, MAX_PATH_LEN, filename);
+    if (n <= 1) return 0;
+    if (!is_sensitive_path(f->path, _write_flags(flags))) return 0;
+
     f->pid = pid;
     f->ns_pid = entry->ns_pid;
     f->lineage_id = entry->lineage_id;
-    f->flags = ctx->args[2];
+    f->flags = flags;
     bpf_get_current_comm(&f->comm, sizeof(f->comm));
-    bpf_probe_read_user_str(f->path, MAX_PATH_LEN, (const char *)ctx->args[1]);
     RB_OUT(file_events, f, sizeof(*f), DROP_FILE);
     return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_openat")
+int trace_openat(struct trace_event_raw_sys_enter *ctx) {
+    return handle_openat((const char *)ctx->args[1], (int)ctx->args[2]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_openat2")
+int trace_openat2(struct trace_event_raw_sys_enter *ctx) {
+    struct open_how how = {};
+    bpf_probe_read_user(&how, sizeof(how), (const void *)ctx->args[2]);
+    return handle_openat((const char *)ctx->args[1], (int)how.flags);
 }
 
 // Commit a pending exec only if it succeeded. Doing this at exit (not at sys_enter) means
 // failed execve() calls (every PATH miss) no longer create phantom events or lineage entries,
 // and comm is the NEW program's name instead of the pre-exec one.
-SEC("tracepoint/syscalls/sys_exit_execve")
-int trace_exit_execve(struct trace_event_raw_sys_exit *ctx) {
+static __always_inline int handle_exec_exit(struct trace_event_raw_sys_exit *ctx) {
     u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct lineage_entry_t *e = bpf_map_lookup_elem(&pending_exec, &pid);
     if (!e) return 0;
@@ -567,6 +617,16 @@ int trace_exit_execve(struct trace_event_raw_sys_exit *ctx) {
     RB_OUT(exec_events, pe, sizeof(*pe), DROP_EXEC);
     bpf_map_delete_elem(&pending_exec, &pid);
     return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_execve")
+int trace_exit_execve(struct trace_event_raw_sys_exit *ctx) {
+    return handle_exec_exit(ctx);
+}
+
+SEC("tracepoint/syscalls/sys_exit_execveat")
+int trace_exit_execveat(struct trace_event_raw_sys_exit *ctx) {
+    return handle_exec_exit(ctx);
 }
 
 // A new process inherits its parent's lineage at fork. Without this, a process that forks and
@@ -597,17 +657,6 @@ int trace_sched_exit(struct trace_event_raw_sched_process_template *ctx) {
     u32 tgid = bpf_get_current_pid_tgid() >> 32;
     bpf_map_delete_elem(&lineage_map, &tgid);
     bpf_map_delete_elem(&pending_exec, &tgid);
-    return 0;
-}
-
-// Counts sendmsg() calls per PID (byte counting would need msghdr parsing).
-SEC("tracepoint/syscalls/sys_enter_sendmsg")
-int trace_sendmsg(struct trace_event_raw_sys_enter *ctx) {
-    u32 pid = bpf_get_current_pid_tgid() >> 32;
-    if (!bpf_map_lookup_elem(&lineage_map, &pid)) return 0;
-    u64 *vol = bpf_map_lookup_elem(&data_volume, &pid);
-    u64 n = (vol ? *vol : 0) + 1;
-    bpf_map_update_elem(&data_volume, &pid, &n, BPF_ANY);
     return 0;
 }
 
@@ -649,6 +698,11 @@ int BPF_PROG(kernel_module_request_lsm, char *kmod_name) {
     bpf_probe_read_kernel_str(s->alert.binary_path, MAX_PATH_LEN, kmod_name);
     RB_OUT(alert_events, &s->alert, sizeof(s->alert), DROP_ALERT);
     return 0;
+}
+
+static __always_inline void fill_file_path(char *dst, struct file *file) {
+    const unsigned char *name = BPF_CORE_READ(file, f_path.dentry, d_name.name);
+    bpf_probe_read_kernel_str(dst, MAX_PATH_LEN, name);
 }
 
 SEC("lsm/kernel_read_file")

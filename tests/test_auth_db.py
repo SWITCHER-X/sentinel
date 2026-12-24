@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Tests for the auth + SQLite layer (sentinel_auth) and hub auth wiring.
 Run: python3 tests/test_auth_db.py"""
-import json
 import os
 import sys
 import tempfile
 import time
 import unittest
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "collector"))

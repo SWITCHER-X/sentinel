@@ -1,1093 +1,730 @@
 version: '2.0'
 metadata:
-  description: Project SENTINEL - Enterprise Detection Rules
-  version: 2.1.0
-  updated: '2026-10-15'
+  description: Project SENTINEL - server-safe detection rules
+  version: 3.0.0
+  updated: '2026-12-24'
   author: Project SENTINEL Team
   mitre_version: '15.1'
 rules:
+# ─── Reverse shells / download-execute (high-confidence, enforce by default) ───
 - id: 1001
-  name: Reverse Shell - nc -e
-  pattern: nc\s+-e
+  name: Reverse Shell - netcat exec
+  pattern: '(?:^|\s)-e(?:\s|$)'
+  binary_pattern: '(nc|ncat|netcat)'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
   tags:
   - reverse-shell
-  - initial-access
-  flags: 3
+  flags: 7
 - id: 1002
-  name: Reverse Shell - bash -i
-  pattern: bash\s+-i
+  name: Reverse Shell - bash interactive TCP
+  pattern: '\bbash\s+-i\b.*(?:/dev/tcp/|0>&1|>&\s*/dev/)'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
   tags:
   - reverse-shell
-  - initial-access
   flags: 3
 - id: 1003
   name: Reverse Shell - /dev/tcp/
-  pattern: /dev/tcp/
+  pattern: '/dev/tcp/'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
   tags:
   - reverse-shell
-  - initial-access
   flags: 3
 - id: 1004
-  name: Reverse Shell - socat
-  pattern: socat.*TCP.*EXEC
+  name: Reverse Shell - socat EXEC
+  pattern: '\bTCP[46]?:.*\bEXEC:'
+  binary_pattern: 'socat'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
   tags:
   - reverse-shell
-  - initial-access
-  flags: 3
+  flags: 7
 - id: 1005
-  name: Reverse Shell - perl/python/ruby one-liners
-  pattern: (perl|python|ruby|php|nc|ncat|socat).*reverse.*shell|shell.*reverse
-  action: KILL
-  severity: CRITICAL
+  name: Scripted reverse shell one-liner
+  pattern: '\b(?:socket|IO::Socket|TCPSocket)\b.*\b(?:connect|new)\b.*\b(?:exec|system|/bin/(?:ba)?sh)\b'
+  binary_pattern: '(python[0-9.]*|pypy[0-9]*|perl|ruby|php)'
+  action: ALERT
+  severity: HIGH
   mitre:
-  - T1059.004
   - T1059.006
-  - T1059.007
   tags:
   - reverse-shell
-  - scripting
-  flags: 3
+  flags: 5
 - id: 1006
-  name: Reverse Shell - PowerShell
-  binary_pattern: (pwsh|powershell)
-  pattern: (Invoke-Expression|IEX|DownloadString|DownloadFile).*http
-  action: KILL
-  severity: CRITICAL
+  name: Reverse Shell - PowerShell download string
+  pattern: '(?:Invoke-Expression|IEX|DownloadString|DownloadFile|Net\.WebClient).*https?://'
+  binary_pattern: '(pwsh|powershell)'
+  action: ALERT
+  severity: HIGH
   mitre:
   - T1059.001
   tags:
   - reverse-shell
-  - powershell
   flags: 5
 - id: 1007
-  name: Webshell - PHP/ASP/JSP
-  binary_pattern: (php|php-fpm|httpd|nginx|apache2|tomcat|jetty)
-  pattern: (eval|exec|system|shell_exec|passthru|proc_open|popen).*\$_
+  name: PHP webshell command-line execution
+  pattern: '\b(?:eval|shell_exec|system|passthru|proc_open|popen)\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)'
+  binary_pattern: '(php|php-fpm)'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1505.003
   tags:
   - webshell
-  - web-application
   flags: 5
+# ─── Download-and-execute ───
 - id: 2001
-  name: Pipe Download Execute - curl|bash
-  pattern: (curl|wget|fetch|aria2c).*\|.*(bash|sh|zsh|python|perl|python3|node|ruby)
+  name: Pipe Download Execute
+  pattern: '\b(?:curl|wget|fetch|aria2c)\b[^|]*\|\s*(?:/usr/bin/|/bin/)?(?:bash|sh|zsh|dash|ksh|python3?|perl|ruby|node)\b'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
-  - T1105
   tags:
-  - pipe-exec
-  - lolbas
-  - fileless
-  flags: 3
-- id: 2002
-  name: Pipe Download Execute - curl -s|sh
-  pattern: curl\s+(-s|--silent).*\|.*sh
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1059.004
-  - T1105
-  tags:
-  - pipe-exec
-  - silent-download
+  - download-execute
   flags: 3
 - id: 2003
   name: Process Substitution Execution
-  pattern: (bash|sh|zsh)\s+<(curl|wget).*http
+  pattern: '\b(?:bash|sh|zsh)\s+<\(\s*(?:curl|wget)\b[^)]*https?://'
   action: KILL
   severity: CRITICAL
   mitre:
   - T1059.004
   tags:
-  - process-substitution
-  - fileless
+  - download-execute
   flags: 3
 - id: 2004
   name: Base64 Encoded Payload Execution
-  pattern: (base64|openssl).*(-d|-decode).*\|.*(bash|sh|python|perl)
+  pattern: '\b(?:base64|openssl)\b[^|]*(?:-d|--decode|-base64)[^|]*\|\s*(?:/usr/bin/|/bin/)?(?:bash|sh|zsh|dash|python3?|perl|ruby|node)\b'
   action: KILL
   severity: CRITICAL
   mitre:
-  - T1027
-  - T1059.004
+  - T1140
   tags:
-  - encoded-payload
-  - obfuscation
+  - download-execute
   flags: 3
 - id: 2005
-  name: Python One-Liner Download Execute
-  pattern: python.*(-c|--command).*urllib|requests.*http.*exec|eval
-  action: KILL
-  severity: CRITICAL
+  name: Python one-liner download and execute
+  pattern: '\s-c\b.*(?:urllib|requests|http\.client)[^;]*(?:exec\(|eval\(|os\.system|subprocess\.|__import__\()'
+  binary_pattern: '(python[0-9.]*|pypy[0-9]*)'
+  action: ALERT
+  severity: HIGH
   mitre:
   - T1059.006
-  - T1105
   tags:
-  - python
-  - fileless
-  flags: 3
+  - download-execute
+  flags: 5
 - id: 2006
-  name: Node.js One-Liner Download Execute
-  binary_pattern: (node|nodejs)
-  pattern: (require\(.*http|fetch|axios).*eval|Function\(.*\)
-  action: KILL
-  severity: CRITICAL
+  name: Node.js download and execute
+  pattern: '(?:require\(|fetch\(|axios)[^;]*(?:eval\b|new Function|child_process|\bexec\(|\bspawn\()'
+  binary_pattern: '(node|nodejs)'
+  action: ALERT
+  severity: HIGH
   mitre:
   - T1059.007
-  - T1105
   tags:
-  - nodejs
-  - fileless
+  - download-execute
   flags: 5
+# ─── Credential and sensitive-file access (command line) ───
 - id: 3001
-  name: Shadow File Access
-  pattern: (cat|cp|dd|strings|grep|awk|sed|cut).*shadow
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1003.008
-  tags:
-  - credential-access
-  - etc-shadow
-  flags: 3
-- id: 3002
-  name: Passwd File Access
-  pattern: (cat|cp|dd|strings|grep|awk|sed|cut).*passwd
+  name: Shadow file access
+  pattern: '(?:^|[\s"=])/etc/shadow\b'
   action: ALERT
   severity: HIGH
   mitre:
   - T1003.008
   tags:
   - credential-access
-  - etc-passwd
   flags: 3
 - id: 3003
-  name: SSH Private Key Access
-  pattern: \.ssh/(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)
+  name: SSH private key access
+  pattern: '(?:^|[\s"=])(?:/root|/home/[^/\s]+)/\.ssh/(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)\b'
   action: ALERT
   severity: HIGH
   mitre:
-  - T1555.004
+  - T1552.004
   tags:
   - credential-access
-  - ssh-keys
   flags: 3
 - id: 3004
-  name: Sudoers File Access
-  pattern: (cat|cp|dd|visudo|grep|awk|sed).*sudoers
+  name: Sudoers file access
+  pattern: '(?:^|[\s"=])/etc/sudoers\b'
   action: ALERT
   severity: HIGH
   mitre:
   - T1548.003
   tags:
-  - privilege-escalation
-  - sudoers
+  - privilege
   flags: 3
 - id: 3005
-  name: Kerberos Credential Access
-  pattern: (klist|kinit|ktutil|kdestroy).*(-k|-t|keytab)
+  name: Kerberos credential access
+  pattern: '\b(?:klist|kinit|ktutil|kdestroy)\b.*(?:-k|-t|keytab)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
-  - T1558.003
+  - T1558
   tags:
-  - kerberos
   - credential-access
   flags: 3
 - id: 3006
-  name: Browser Credential Dumping
-  binary_pattern: (chrome|firefox|chromium|brave|edge)
-  pattern: (Login Data|key4.db|logins.json|cookies.sqlite)
+  name: Browser credential file access
+  pattern: '(?:Login Data|key4\.db|logins\.json|cookies\.sqlite)'
+  binary_pattern: '(chrome|chromium|firefox|brave|edge)'
   action: ALERT
-  severity: HIGH
+  severity: MEDIUM
   mitre:
   - T1555.003
   tags:
   - credential-access
-  - browser
   flags: 5
 - id: 3007
-  name: AWS/GCP/Azure CLI Credential Access
-  binary_pattern: (aws|gcloud|az|kubectl)
-  pattern: (configure|auth|login|get-credentials).*--profile|--key|--secret
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1528
-  - T1552
-  tags:
-  - cloud-credentials
-  flags: 5
-- id: 4001
-  name: Sudo/SU Abuse
-  binary_pattern: (sudo|su|doas|pkexec)
-  pattern: (sudo|su|doas|pkexec).*(-i|-s|bash|sh|/bin/)
+  name: Cloud CLI credential export
+  pattern: '\b(?:configure|auth|login|get-credentials)\b.*(?:--profile|--key|--secret|--kubeconfig)'
+  binary_pattern: '(aws|gcloud|az|kubectl)'
   action: ALERT
   severity: MEDIUM
+  mitre:
+  - T1552.001
+  tags:
+  - credential-access
+  flags: 5
+# ─── Privilege, environment and driver activity ───
+- id: 4001
+  name: Privileged shell via sudo/su
+  pattern: '\s(?:-i|-s|bash|sh|/bin/(?:ba)?sh)\b'
+  binary_pattern: '(sudo|su|doas|pkexec)'
+  action: ALERT
+  severity: LOW
   mitre:
   - T1548.003
   tags:
-  - privilege-escalation
-  - sudo
-  flags: 5
-- id: 4002
-  name: "SUID/SGID Binary Execution"
-  binary_pattern: "(find|bash|sh|python|perl|ruby|vim|nano|awk|sed|cp|mv)"
-  pattern: ""
-  action: "ALERT"
-  severity: "LOW"
-  mitre:
-  - "T1548.001"
-  tags:
-  - "privilege-escalation"
-  - "suid"
-  flags: 4
-  uid_min: 0
-  uid_max: 0
+  - privilege
+  flags: 7
 - id: 4003
-  name: LD_PRELOAD Hijack Attempt
-  pattern: LD_PRELOAD=
+  name: LD_PRELOAD injection
+  pattern: '\bLD_PRELOAD\s*='
   action: ALERT
-  severity: HIGH
+  severity: MEDIUM
   mitre:
   - T1574.006
   tags:
-  - privilege-escalation
-  - library-injection
+  - defense-evasion
   flags: 3
 - id: 4004
-  name: LD_LIBRARY_PATH Hijack
-  pattern: LD_LIBRARY_PATH=
+  name: LD_LIBRARY_PATH override
+  pattern: '\bLD_LIBRARY_PATH\s*='
   action: ALERT
-  severity: MEDIUM
+  severity: LOW
   mitre:
   - T1574.006
   tags:
-  - privilege-escalation
-  - library-injection
+  - defense-evasion
   flags: 3
-- id: 4005
-  name: Cron/Service Persistence
-  binary_pattern: (crontab|systemctl|service|update-rc.d|chkconfig|systemd-run|at|batch)
-  pattern: ''
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1053.003
-  - T1543.002
-  tags:
-  - persistence
-  - cron
-  - systemd
-  flags: 4
 - id: 4006
-  name: Kernel Module Load
-  binary_pattern: (insmod|modprobe|kmod)
-  pattern: ''
+  name: Kernel module load
+  binary_pattern: '(insmod|modprobe|kmod)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1547.006
   tags:
-  - kernel
   - persistence
   flags: 4
 - id: 4007
-  name: Capabilities Abuse
-  binary_pattern: (getcap|setcap|capsh)
-  pattern: ''
+  name: Linux capability tool invocation
+  binary_pattern: '(getcap|setcap|capsh)'
+  action: ALERT
+  severity: LOW
+  mitre:
+  - T1548.001
+  tags:
+  - privilege
+  flags: 4
+# ─── Defense evasion ───
+- id: 5001
+  name: Shell history or login-record tampering
+  pattern: '\b(?:history|last|lastb|utmpdump|wtmp|btmp)\b.*(?:-c|-d|--clear|>\s*/dev/null)'
   action: ALERT
   severity: MEDIUM
-  mitre:
-  - T1548.002
-  tags:
-  - linux-capabilities
-  flags: 4
-- id: 5001
-  name: Log Tampering - history/wtmp/utmp
-  pattern: (history|last|lastb|utmpdump|wtmp|btmp).*(-c|-d|--clear|>\s*/dev/null)
-  action: KILL
-  severity: CRITICAL
   mitre:
   - T1070.003
   tags:
   - defense-evasion
-  - log-tampering
   flags: 3
 - id: 5002
-  name: Audit Log Tampering
-  binary_pattern: (auditctl|ausearch|aureport|audispd)
-  pattern: ''
+  name: Audit tool invocation
+  binary_pattern: '(auditctl|ausearch|aureport|audispd)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1562.002
   tags:
   - defense-evasion
-  - audit
   flags: 4
 - id: 5003
-  name: Timestamp Modification
-  binary_pattern: touch
-  pattern: touch.*(-r|--reference|-t|-d).*
+  name: File timestamp modification
+  pattern: '\s(?:-r|--reference|-t|-d)\s'
+  binary_pattern: 'touch'
   action: ALERT
-  severity: MEDIUM
+  severity: LOW
   mitre:
   - T1070.006
   tags:
   - defense-evasion
-  - timestomp
-  flags: 3
+  flags: 7
 - id: 5004
-  name: Binary Padding/Overwrite
-  binary_pattern: (dd|cp|cat|tee|printf|echo)
-  pattern: (if=|of=).*\.(so|exe|bin|elf)
+  name: Binary overwrite via dd
+  pattern: '\b(?:if|of)=[^\s]+\.(?:so|exe|bin|elf)\b'
+  binary_pattern: '(dd|cp|cat|tee|printf|echo)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
-  - T1027.001
+  - T1070.002
   tags:
   - defense-evasion
-  - binary-padding
-  flags: 3
+  flags: 7
 - id: 5005
-  name: Process Injection via ptrace
-  pattern: ptrace.*PTRACE_ATTACH|gdb.*-p
+  name: Debugger or ptrace attach
+  pattern: '(?:\bptrace\b.*PTRACE_ATTACH|\bgdb\b.*\s-p\s*\d+)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
-  - T1055.008
+  - T1055
   tags:
-  - process-injection
-  - ptrace
+  - defense-evasion
   flags: 3
+# ─── Discovery ───
 - id: 6001
-  name: Network Recon - Port Scanning Tools
-  binary_pattern: (nmap|masscan|zmap|rustscan|naabu|unicornscan)
-  pattern: ''
+  name: Network recon tool
+  binary_pattern: '(nmap|masscan|zmap|rustscan|naabu|unicornscan)'
   action: ALERT
   severity: MEDIUM
   mitre:
   - T1046
   tags:
   - discovery
-  - port-scan
-  flags: 4
-- id: 6002
-  name: System Info Discovery
-  binary_pattern: (uname|lscpu|lsmem|lsblk|lspci|lsusb|dmidecode|hwprobe)
-  pattern: ''
-  action: ALERT
-  severity: LOW
-  mitre:
-  - T1082
-  tags:
-  - discovery
-  - system-info
   flags: 4
 - id: 6003
-  name: Container/K8s Discovery
-  binary_pattern: (kubectl|docker|ctr|crictl|nerdctl|podman|crictl)
-  pattern: (get|list|describe).*(-A|--all-namespaces|pods|nodes|services|secrets)
+  name: Container or Kubernetes discovery
+  pattern: '\b(?:get|list|describe)\b.*(?:-A|--all-namespaces|pods|nodes|services|secrets)'
+  binary_pattern: '(kubectl|docker|ctr|crictl|nerdctl|podman)'
   action: ALERT
-  severity: MEDIUM
+  severity: LOW
   mitre:
   - T1613
   tags:
   - discovery
-  - kubernetes
-  - container
   flags: 5
 - id: 6004
-  name: Cloud Metadata Service Access
-  pattern: (169.254.169.254|metadata.google.internal|metadata.azure.com).*\/latest\/meta-data|\/computeMetadata\/v1
-  action: KILL
-  severity: CRITICAL
+  name: Cloud metadata endpoint access
+  pattern: '(?:169\.254\.169\.254|metadata\.google\.internal|metadata\.azure\.com)'
+  action: ALERT
+  severity: HIGH
   mitre:
-  - T1590.005
+  - T1552.005
   tags:
-  - cloud
-  - metadata-service
   - credential-access
   flags: 3
-- id: 6005
-  name: Process Enumeration
-  binary_pattern: (ps|pstree|pgrep|pidof|top|htop|btop|glances)
-  pattern: ''
+# ─── Offensive tooling ───
+- id: 7002
+  name: Remote exploitation toolkit
+  binary_pattern: '(psexec|wmiexec|smbexec|atexec|dcomexec|pth|winexe|crackmapexec|impacket)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1021
+  tags:
+  - lateral-movement
+  flags: 4
+- id: 7003
+  name: Exploitation framework
+  binary_pattern: '(msfconsole|msfvenom|searchsploit|exploitdb)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1588.001
+  tags:
+  - tooling
+  flags: 4
+# ─── Command and control ───
+- id: 9001
+  name: C2 framework binary
+  binary_pattern: '(cobaltstrike|cobalt|meterpreter|sliver|havoc|bruteratel|poshc2|empire|koadic|pupy|merlin|trevorc2|dnscat2|iodine)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1071
+  tags:
+  - c2
+  flags: 4
+- id: 9002
+  name: SSH or proxy port forwarding
+  pattern: '\s(?:-R|-L|-D)\s+\d+'
+  binary_pattern: '(ssh|socat|nc|ncat|proxychains|torsocks|redsocks|stunnel|openvpn|wireguard|tailscale|zerotier)'
   action: ALERT
   severity: LOW
   mitre:
-  - T1057
-  tags:
-  - discovery
-  - process-enum
-  flags: 4
-- id: 7001
-  name: SSH Lateral Movement
-  binary_pattern: (ssh|scp|sftp|rsync)
-  pattern: (-i|-o.*IdentityFile|-o.*ProxyJump|-o.*ProxyCommand).*
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1021.004
-  tags:
-  - lateral-movement
-  - ssh
-  flags: 3
-- id: 7002
-  name: Pass-the-Hash/Ticket Tools
-  binary_pattern: (psexec|wmiexec|smbexec|atexec|dcomexec|pth|winexe|crackmapexec|impacket)
-  pattern: ''
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1550.002
-  - T1550.003
-  tags:
-  - lateral-movement
-  - pass-the-hash
-  flags: 4
-- id: 7003
-  name: Remote Service Exploitation
-  binary_pattern: (msfconsole|msfvenom|searchsploit|exploitdb)
-  pattern: ''
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1210
-  tags:
-  - exploitation
-  - metasploit
-  flags: 4
-- id: 8001
-  name: Archive Collection
-  binary_pattern: (tar|zip|gzip|bzip2|xz|7z|rar)
-  pattern: (-c|-a|--create).*(-z|-j|-J).*\.(tar|tgz|tbz2|txz|zip)
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1560.001
-  tags:
-  - collection
-  - archiving
-  flags: 3
-- id: 8002
-  name: Email Collection
-  binary_pattern: (mail|mailx|mutt|alpine|thunderbird|evolution)
-  pattern: ''
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1114
-  tags:
-  - collection
-  - email
-  flags: 4
-- id: 9001
-  name: C2 - Known Malware Binaries
-  binary_pattern: (cobaltstrike|beacon|metasploit|meterpreter|sliver|havoc|bruteratel|poshc2|empire|koadic|pupy|merlin|trevorc2|dnscat2|iodine|chisel|ligolo|nps|frp|ngrok|cloudflared)
-  pattern: ''
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1219
-  - T1573
-  tags:
-  - c2
-  - remote-access-tool
-  flags: 4
-- id: 9002
-  name: C2 - Tunneling/Proxy Tools
-  binary_pattern: (ssh|socat|nc|ncat|proxychains|torsocks|redsocks|stunnel|openvpn|wireguard|tailscale|zerotier)
-  pattern: (-R|-L|-D|-w|--proxy|--tunnel).*[0-9]+
-  action: ALERT
-  severity: HIGH
-  mitre:
   - T1572
-  - T1090
   tags:
   - c2
-  - tunneling
-  - proxy
-  flags: 3
-- id: 9003
-  name: DNS Tunneling
-  pattern: (dig|nslookup|host|drill).*@.*\.(tk|ml|ga|cf|gq|xyz|top|club|online|site|space|website|pw|cc|ws|info|biz|name|mobi|pro|tel|asia|me|io|co|tv|cc|sh|ac|io|ai|gg|nu|vc|sc|vg|gd|ms|je|im|io|sh|ac|io|gg)
+  flags: 7
+- id: 9006
+  name: Tunnel or reverse-proxy binary
+  binary_pattern: '(ngrok|cloudflared|frp|frpc|frps|chisel|ligolo|nps|wstunnel|gost)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1572
   tags:
   - c2
-  - dns-tunneling
-  flags: 3
-- id: 9004
-  name: Outbound to Blocked Country
-  pattern: ''
-  action: BLOCK
-  severity: HIGH
-  mitre:
-  - T1090.003
-  tags:
-  - geo-block
-  - network
-  flags: 32
-- id: 9005
-  name: Suspicious High Port Connections
-  pattern: ''
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1090
-  tags:
-  - network
-  - high-ports
-  flags: 32
+  flags: 4
+# ─── Collection and exfiltration ───
 - id: 10001
-  name: Large Data Transfer - scp/rsync
-  binary_pattern: (scp|rsync|sftp|scp|ftp|s3cmd|aws|gsutil|azcopy|rclone)
-  pattern: ''
+  name: Large file transfer tool
+  binary_pattern: '(scp|rsync|sftp|ftp|s3cmd|gsutil|azcopy|rclone)'
   action: ALERT
-  severity: MEDIUM
+  severity: LOW
   mitre:
-  - T1048
-  - T1567
+  - T1041
   tags:
   - exfiltration
-  - data-transfer
   flags: 4
-- id: 11001
-  name: Ransomware - File Encryption
-  binary_pattern: (gpg|openssl|ccrypt|age|sops|7z|rar|zip|tar)
-  pattern: (-e|-c|--encrypt|--password|-p)
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1486
-  tags:
-  - ransomware
-  - encryption
-  - impact
-  flags: 7
-- id: 11002
-  name: Disk Wiping
-  binary_pattern: (dd|shred|wipe|scrub|badblocks|mkfs|fdisk|parted|sfdisk)
-  pattern: (of=|if=).*\/(sd|hd|vd|nvme|mmcblk|loop|dm-|md|zram)
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1561.001
-  - T1561.002
-  tags:
-  - impact
-  - disk-wipe
-  - destruction
-  flags: 3
-- id: 11003
-  name: Service Stop/Disable
-  binary_pattern: (systemctl|service|chkconfig|update-rc.d|rc-update|sv|svcadm)
-  pattern: (stop|disable|mask|kill).*
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1489
-  tags:
-  - impact
-  - service-stop
-  flags: 4
-- id: 12001
-  name: Container Escape - nsenter
-  pattern: nsenter.*-t\s+1\s+-m\s+-u\s+-n
-  action: KILL
-  severity: CRITICAL
-  mitre:
-  - T1611
-  tags:
-  - container-escape
-  - nsenter
-  flags: 3
-- id: 12002
-  name: Container Escape - Privileged Pod
-  binary_pattern: (kubectl|docker|podman|ctr|nerdctl|crictl)
-  pattern: (--privileged|hostPID|hostNetwork|hostIPC|cap-add=SYS_ADMIN|cap-add=CAP_DAC_OVERRIDE|securityContext.privileged)
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1611
-  tags:
-  - container-escape
-  - kubernetes
-  - privileged
-  flags: 5
-- id: 12003
-  name: Container Escape - CVE-2022-0811 (CRI-O)
-  binary_pattern: (crictl|crio|runc|containerd)
-  pattern: ''
-  action: ALERT
-  severity: CRITICAL
-  mitre:
-  - T1611
-  tags:
-  - container-escape
-  - cve-2022-0811
-  flags: 4
-- id: 12004
-  name: Kubernetes RBAC Abuse
-  binary_pattern: kubectl
-  pattern: (create|patch|update).*rolebinding|clusterrolebinding|role|clusterrole.*--user|--group|--serviceaccount
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1098
-  tags:
-  - kubernetes
-  - rbac
-  - privilege-escalation
-  flags: 3
-- id: 12005
-  name: Container Drift - Unexpected Process
-  lineage_id: 0
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1611
-  tags:
-  - container-drift
-  - anomaly
-  flags: 8
-- id: 13001
-  name: Crypto Miner Binary
-  binary_pattern: (xmrig|cpuminer|minerd|ccminer|ethminer|sgminer|bfgminer|t-rex|teamredminer|nbminer|lolminer|gminer|bmminer|claymore|phoenixminer|nanominer|wildrig|rigel|verthashminer|kawpowminer|kawpowd|randomx|monero|xmrig|xmrig-nvidia|xmrig-amd)
-  pattern: ''
-  action: KILL
-  severity: HIGH
-  mitre:
-  - T1496
-  tags:
-  - cryptomining
-  - resource-hijacking
-  flags: 4
-- id: 13002
-  name: Crypto Mining Pool Connection
-  pattern: (stratum|xmr|eth|etc|btc|ltc|doge|xdag|beam|grin|ckb|rvn|cfx|erg|flux|ktn|rx|rx2|rx3|rx4|rx5|rx6|rx7|rx8|rx9|rx0).*\.(com|net|org|io|xyz|top|me|online|site|space|pool|mining)
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1496
-  tags:
-  - cryptomining
-  - network
-  flags: 32
-- id: 13003
-  name: High CPU Sustained (Anomaly)
-  lineage_id: 0
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1496
-  tags:
-  - cryptomining
-  - anomaly
-  - resource
-  flags: 8
-- id: 14001
-  name: Package Manager Abuse - Unexpected Install
-  binary_pattern: (apt|apt-get|yum|dnf|pacman|zypper|apk|emerge|pip|npm|yarn|pnpm|gem|cargo|go|composer|maven|gradle|nuget)
-  pattern: (install|add|get).*(-y|--yes|--assume-yes|--force|--allow-unauthenticated)
-  action: ALERT
-  severity: MEDIUM
-  mitre:
-  - T1195.002
-  tags:
-  - supply-chain
-  - package-manager
-  flags: 5
-- id: 14002
-  name: Unsigned/Modified Binary Execution
-  pattern: ''
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1553.002
-  tags:
-  - integrity
-  - unsigned-binary
-  flags: 0
-- id: 15001
-  name: 'PCI-DSS: PAN Data Access'
-  pattern: '[0-9]{13,19}|[0-9]{4}[-\s]?[0-9]{4}[-\s]?[0-9]{4}[-\s]?[0-9]{4}'
-  action: ALERT
-  severity: HIGH
-  mitre: []
-  tags:
-  - compliance
-  - pci-dss
-  - pan
-  flags: 3
-- id: 15002
-  name: 'HIPAA: PHI Access Patterns'
-  pattern: (ssn|social.security|medical|health|patient|diagnosis|prescription|icd|hipaa|phi|pii)
-  action: ALERT
-  severity: HIGH
-  mitre: []
-  tags:
-  - compliance
-  - hipaa
-  - phi
-  flags: 3
-- id: 15003
-  name: 'GDPR: Personal Data Access'
-  pattern: (gdpr|personal.data|pii|email|address|phone|ip.address|cookie|consent)
-  action: ALERT
-  severity: MEDIUM
-  mitre: []
-  tags:
-  - compliance
-  - gdpr
-  - pii
-  flags: 3
 - id: 15004
-  name: Database Dump/Export
-  binary_pattern: (mysqldump|pg_dump|mongodump|redis-cli|sqlite3|sqlcmd|bcp|expdp|impdp)
-  pattern: ''
+  name: Database dump tool
+  binary_pattern: '(mysqldump|pg_dump|mongodump|sqlcmd|bcp|expdp|impdp)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1005
   tags:
-  - compliance
-  - data-exfiltration
-  - database
+  - collection
   flags: 4
-- id: 16001
-  name: 'FIM: /etc/passwd Modification'
-  pattern: /etc/passwd
-  action: ALERT
-  severity: CRITICAL
-  mitre:
-  - T1003.008
-  tags:
-  - fim
-  - critical-file
-  - etc-passwd
-  flags: 64
-- id: 16002
-  name: 'FIM: /etc/shadow Modification'
-  pattern: /etc/shadow
+# ─── Impact ───
+- id: 11002
+  name: Raw block-device overwrite
+  pattern: '(?:^|\s)of=/dev/(?:sd|hd|vd|nvme|mmcblk|loop|dm-|md|zram)'
+  binary_pattern: '(dd|ddrescue)'
   action: KILL
   severity: CRITICAL
   mitre:
-  - T1003.008
+  - T1485
+  tags:
+  - destructive
+  flags: 7
+- id: 11003
+  name: Security service stop or disable
+  pattern: '\b(?:stop|disable|mask|kill)\b.*\b(?:sentinel|auditd|sshd|firewalld|iptables|nftables|ufw|apparmor|selinux)\b'
+  binary_pattern: '(systemctl|service)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1562.001
+  tags:
+  - defense-evasion
+  flags: 7
+- id: 11004
+  name: Raw block-device shredding
+  pattern: '\s/dev/(?:sd|hd|vd|nvme|mmcblk|dm-|md)'
+  binary_pattern: '(shred|wipe|scrub)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1485
+  tags:
+  - destructive
+  flags: 7
+- id: 13001
+  name: Crypto miner binary
+  binary_pattern: '(xmrig|xmrig-nvidia|xmrig-amd|cpuminer|minerd|ccminer|ethminer|sgminer|bfgminer|t-rex|teamredminer|nbminer|lolminer|gminer|bmminer|claymore|phoenixminer|nanominer|wildrig|rigel|verthashminer|kawpowminer|kawpowd)'
+  action: KILL
+  severity: CRITICAL
+  mitre:
+  - T1496
+  tags:
+  - impact
+  flags: 4
+# ─── Container escape ───
+- id: 12001
+  name: Host namespace entry via nsenter
+  pattern: '\bnsenter\b.*(?:-t\s*1\b|--target\s*=?\s*1\b).*(?:-m|-u|-n|--mount|--uts|--net)'
+  action: ALERT
+  severity: HIGH
+  mitre:
+  - T1611
+  tags:
+  - container-escape
+  flags: 3
+- id: 12002
+  name: Privileged container launch
+  pattern: '\b(?:--privileged|--cap-add[= ]SYS_ADMIN|hostPID|hostNetwork|hostIPC)\b'
+  binary_pattern: '(kubectl|docker|podman|ctr|nerdctl|crictl)'
+  action: ALERT
+  severity: MEDIUM
+  mitre:
+  - T1611
+  tags:
+  - container-escape
+  flags: 5
+- id: 12004
+  name: Kubernetes RBAC binding change
+  pattern: '\b(?:create|patch|update)\b.*\b(?:rolebinding|clusterrolebinding|role|clusterrole)\b.*(?:--user|--group|--serviceaccount)'
+  binary_pattern: 'kubectl'
+  action: ALERT
+  severity: MEDIUM
+  mitre:
+  - T1098
+  tags:
+  - privilege
+  flags: 7
+# ─── File integrity monitoring (writes only, matched against the path) ───
+- id: 16001
+  name: FIM - /etc/passwd modification
+  pattern: '^/etc/passwd$'
+  action: ALERT
+  severity: CRITICAL
+  mitre:
+  - T1098
   tags:
   - fim
-  - critical-file
-  - etc-shadow
+  flags: 64
+- id: 16002
+  name: FIM - /etc/shadow modification
+  pattern: '^/etc/(?:shadow|gshadow)$'
+  action: ALERT
+  severity: CRITICAL
+  mitre:
+  - T1098
+  tags:
+  - fim
   flags: 64
 - id: 16003
-  name: 'FIM: /etc/sudoers Modification'
-  pattern: /etc/sudoers
+  name: FIM - /etc/sudoers modification
+  pattern: '^/etc/sudoers(?:\.d/.*)?$'
   action: ALERT
   severity: CRITICAL
   mitre:
   - T1548.003
   tags:
   - fim
-  - critical-file
-  - sudoers
   flags: 64
 - id: 16004
-  name: 'FIM: SSH Config Modification'
-  pattern: /etc/ssh/sshd_config|/etc/ssh/ssh_config|~/.ssh/authorized_keys|~/.ssh/config
+  name: FIM - SSH configuration modification
+  pattern: '^/etc/ssh/(?:sshd_config|ssh_config)$|^/root/\.ssh/(?:authorized_keys|config)$'
   action: ALERT
   severity: HIGH
   mitre:
   - T1098.004
   tags:
   - fim
-  - ssh
-  - persistence
   flags: 64
 - id: 16005
-  name: 'FIM: Systemd Service Modification'
-  pattern: /etc/systemd/system/|/lib/systemd/system/|/usr/lib/systemd/system/
+  name: FIM - systemd unit modification
+  pattern: '^/etc/systemd/'
   action: ALERT
   severity: HIGH
   mitre:
   - T1543.002
   tags:
   - fim
-  - systemd
-  - persistence
   flags: 64
 - id: 16006
-  name: 'FIM: Cron Modification'
-  pattern: /etc/cron|/var/spool/cron|/etc/anacrontab
+  name: FIM - cron modification
+  pattern: '^/etc/(?:cron|crontab|anacrontab)|^/var/spool/cron/'
   action: ALERT
   severity: HIGH
   mitre:
   - T1053.003
   tags:
   - fim
-  - cron
-  - persistence
   flags: 64
 - id: 16007
-  name: 'FIM: Kernel Module Config'
-  pattern: /etc/modprobe.d/|/etc/modules-load.d/|/etc/depmod.d/
+  name: FIM - kernel module configuration modification
+  pattern: '^/etc/(?:modprobe\.d|modules-load\.d|depmod\.d)/'
   action: ALERT
   severity: HIGH
   mitre:
   - T1547.006
   tags:
   - fim
-  - kernel
-  - persistence
   flags: 64
 - id: 16008
-  name: 'FIM: Bootloader Config'
-  pattern: /boot/grub|/boot/efi|/etc/default/grub
+  name: FIM - bootloader configuration modification
+  pattern: '^/boot/|^/etc/default/grub$'
   action: ALERT
-  severity: CRITICAL
+  severity: HIGH
   mitre:
-  - T1542.003
+  - T1542
   tags:
   - fim
-  - bootloader
-  - persistence
   flags: 64
+# ─── Persistence and shell-based writes ───
 - id: 17001
-  name: 'Persistence: Systemd Unit Write via Shell'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+)[^|;]*/etc/systemd/(?:system|user)/
+  name: Persistence - systemd unit write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+)[^|;]*/etc/systemd/(?:system|user)/'
   action: ALERT
-  severity: HIGH
+  severity: MEDIUM
   mitre:
   - T1543.002
-  - T1053.006
   tags:
   - persistence
-  - systemd
-  - defense-evasion
   flags: 3
 - id: 17002
-  name: 'Persistence: systemd-run Transient Unit'
-  pattern: systemd-run\s+[^|;]*(?:--unit|--scope)
+  name: Persistence - systemd-run transient unit
+  pattern: '\bsystemd-run\b.*(?:--unit|--scope|--user)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1543.002
-  - T1059.004
   tags:
   - persistence
-  - systemd
-  - execution
   flags: 3
 - id: 17003
-  name: 'Persistence: SSH Authorized Keys Write'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*\.ssh/authorized_keys
+  name: Persistence - SSH authorized_keys write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*\.ssh/authorized_keys'
   action: ALERT
-  severity: CRITICAL
+  severity: HIGH
   mitre:
   - T1098.004
   tags:
   - persistence
-  - ssh
-  - ssh-keys
-  flags: 3
-- id: 17004
-  name: 'Defense Evasion: LD_PRELOAD Injection'
-  pattern: \bLD_PRELOAD\s*=
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1574.006
-  tags:
-  - defense-evasion
-  - library-injection
   flags: 3
 - id: 17005
-  name: 'Defense Evasion: /etc/ld.so.preload Write'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/ld\.so\.preload
-  action: KILL
-  severity: CRITICAL
+  name: Defense Evasion - ld.so.preload write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/ld\.so\.preload'
+  action: ALERT
+  severity: HIGH
   mitre:
   - T1574.006
   tags:
   - defense-evasion
-  - library-injection
-  - rootkit
   flags: 3
 - id: 17006
-  name: 'Defense Evasion: Shell History Tampering'
-  pattern: (?:history\s+-c|unset\s+HISTFILE|HISTFILE=/dev/null|>>?\s*[^|;]*_history|rm\s+[^|;]*_history|shred\s+[^|;]*_history)
+  name: Defense Evasion - shell history tampering
+  pattern: '(?:history\s+-c|unset\s+HISTFILE|HISTFILE=/dev/null|>>?\s*[^|;]*_history|rm\s+[^|;]*_history|shred\s+[^|;]*_history)'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1070.003
   tags:
   - defense-evasion
-  - anti-forensics
   flags: 3
 - id: 17007
-  name: 'Privilege Escalation: Setuid/Setgid chmod'
-  pattern: chmod\s+(?:[ugoa]*\+s|[0-7]*[4-7][0-7]{3})
+  name: Privilege Escalation - setuid/setgid chmod
+  pattern: 'chmod\s+(?:[ugoa]*\+s|[0-7]*[4-7][0-7]{3})'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
   - T1548.001
   tags:
-  - privilege-escalation
-  - suid
+  - privilege
   flags: 3
 - id: 17008
-  name: 'Defense Evasion: Immutable File Attribute (chattr)'
-  pattern: chattr\s+[+-][a-zA-Z]*[ia]
+  name: Defense Evasion - immutable attribute via chattr
+  pattern: 'chattr\s+[+-][a-zA-Z]*[ia]'
+  action: ALERT
+  severity: LOW
+  mitre:
+  - T1562.001
+  tags:
+  - defense-evasion
+  flags: 3
+- id: 17009
+  name: Privilege Escalation - Linux capability via setcap
+  pattern: '\bsetcap\s+[^|;]*cap_'
+  action: ALERT
+  severity: LOW
+  mitre:
+  - T1548.001
+  tags:
+  - privilege
+  flags: 3
+- id: 17011
+  name: Container - Docker socket access
+  pattern: 'docker\.sock'
   action: ALERT
   severity: MEDIUM
   mitre:
-  - T1222.002
-  tags:
-  - defense-evasion
-  - anti-forensics
-  flags: 3
-- id: 17009
-  name: 'Privilege Escalation: Linux Capability via setcap'
-  pattern: \bsetcap\s+[^|;]*cap_
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1548
-  tags:
-  - privilege-escalation
-  - linux-capabilities
-  flags: 3
-- id: 17010
-  name: 'Container Escape: nsenter Host Namespace Access'
-  pattern: \bnsenter\b
-  action: ALERT
-  severity: CRITICAL
-  mitre:
   - T1611
   tags:
   - container-escape
-  - nsenter
-  flags: 3
-- id: 17011
-  name: 'Container Escape: Docker Socket Access'
-  pattern: docker\.sock
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1611
-  tags:
-  - container-escape
-  - container
-  flags: 3
-- id: 17012
-  name: 'Container Escape: unshare Mount Namespace'
-  pattern: unshare\s+[^|;]*(?:--mount|-m)\b
-  action: ALERT
-  severity: HIGH
-  mitre:
-  - T1611
-  tags:
-  - container-escape
-  - privilege-escalation
   flags: 3
 - id: 17013
-  name: 'Credential Access: gdb/strace Attach'
-  pattern: \b(?:gdb|strace)\b[^|;]*-p\s*[0-9]+
+  name: Credential Access - debugger attach
+  pattern: '\b(?:gdb|strace)\b[^|;]*-p\s*[0-9]+'
   action: ALERT
-  severity: HIGH
+  severity: LOW
   mitre:
-  - T1055.008
+  - T1003
   tags:
   - credential-access
-  - ptrace
   flags: 3
 - id: 17014
-  name: 'Credential Access: /proc PID Memory Read'
-  pattern: /proc/[0-9]+/mem
+  name: Credential Access - /proc PID memory read
+  pattern: '/proc/[0-9]+/mem'
   action: ALERT
-  severity: CRITICAL
+  severity: HIGH
   mitre:
   - T1003.007
   tags:
   - credential-access
-  - process-injection
   flags: 3
 - id: 17015
-  name: 'Defense Evasion: System Log Tampering'
-  pattern: journalctl\s+[^|;]*(?:--rotate|--vacuum)|rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/var/log/
+  name: Defense Evasion - system log tampering
+  pattern: 'journalctl\s+[^|;]*(?:--rotate|--vacuum)|rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/var/log/'
   action: ALERT
-  severity: HIGH
+  severity: MEDIUM
   mitre:
   - T1070.002
   tags:
   - defense-evasion
-  - log-tampering
   flags: 3
 - id: 17016
-  name: 'Defense Evasion: Firewall Flush (iptables)'
-  pattern: iptables\s+[^|;]*(?:-F\b|--flush)
+  name: Defense Evasion - iptables flush
+  pattern: 'iptables\s+[^|;]*(?:-F\b|--flush)'
   action: ALERT
   severity: MEDIUM
   mitre:
   - T1562.004
   tags:
   - defense-evasion
-  - impact
   flags: 3
 - id: 17017
-  name: 'Persistence: Kernel Module Config Write'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/(?:modprobe\.d|modules-load\.d|depmod\.d)/
+  name: Persistence - kernel module configuration write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/(?:modprobe\.d|modules-load\.d|depmod\.d)/'
   action: ALERT
-  severity: HIGH
+  severity: MEDIUM
   mitre:
   - T1547.006
   tags:
   - persistence
-  - kernel
   flags: 3
 - id: 17018
-  name: 'Persistence: SSH Daemon Config Write'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/ssh/sshd_config
+  name: Persistence - SSH daemon configuration write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/etc/ssh/sshd_config'
   action: ALERT
   severity: HIGH
   mitre:
   - T1098.004
   tags:
   - persistence
-  - ssh
   flags: 3
 - id: 17019
-  name: 'Persistence: Cron File Write via Shell'
-  pattern: (?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/(?:etc/cron\.d/|etc/crontab|var/spool/cron/)
+  name: Persistence - cron file write via shell
+  pattern: '(?:>>?|tee\s+(?:-a\s+)?|cp\s+|mv\s+|install\s+|sed\s+-i\s+)[^|;]*/(?:etc/cron\.d/|etc/crontab|var/spool/cron/)'
   action: ALERT
-  severity: CRITICAL
+  severity: HIGH
   mitre:
   - T1053.003
   tags:
   - persistence
-  - cron
   flags: 3

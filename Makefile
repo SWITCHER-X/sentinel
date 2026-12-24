@@ -77,13 +77,9 @@ check-bpf-hdrs:
 	  exit 1; \
 	fi
 
-## test — run the Python test suites (lineage, auth, state backend, rules)
+## test — run the Python test suite (requires requirements-dev.txt)
 test:
-	python3 tests/test_lineage.py
-	python3 tests/test_auth_db.py
-	python3 tests/test_state_backend.py
-	python3 tests/test_rule_matching.py
-	python3 tests/test_agent_sync.py
+	python3 -m pytest tests -q
 
 ## kernel-test — load the CO-RE object on THIS kernel and check lineage, argv capture and blocking (needs root)
 kernel-test: build-core

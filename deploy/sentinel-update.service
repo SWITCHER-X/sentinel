@@ -3,6 +3,7 @@ Description=Project SENTINEL — staged self-update
 Documentation=file:///opt/sentinel/README.md
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -12,8 +13,24 @@ WorkingDirectory=/opt/sentinel
 EnvironmentFile=-/etc/sentinel/sentinel.env
 ExecStart=/opt/sentinel/.venv/bin/python /opt/sentinel/tools/self_update.py
 TimeoutStartSec=20min
+Restart=no
 StandardOutput=journal
 StandardError=journal
 
 # The updater writes the app tree, the shared venv and the service itself.
 # It intentionally has no [Install]: the dashboard starts it on demand.
+# Root is required for git verification, rsync into /opt, pip into the shared
+# venv and systemctl reload/restart. These hardening options stay compatible
+# with those operations (they only make /usr, /boot and /etc read-only).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# The updater rewrites the app tree/staging, the SQLite state dir, and the
+# systemd unit files (install_units). Everything else stays read-only.
+ReadWritePaths=/opt /opt/sentinel.staging /var/lib/sentinel /etc/systemd/system
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes

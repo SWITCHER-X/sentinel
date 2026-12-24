@@ -3,6 +3,7 @@ Description=Project SENTINEL — Collector Hub
 Documentation=file:///opt/sentinel/README.md
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -14,19 +15,34 @@ ExecStart=/opt/sentinel/.venv/bin/python tools/serve.py
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65535
 StandardOutput=journal
 StandardError=journal
 
 # ─── Security hardening ───
-NoNewPrivileges=yes
+# The dashboard update trigger runs the fixed sudoers rule
+#   sentinel ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block sentinel-update.service
+# sudo is setuid, so NoNewPrivileges must stay disabled for that one action.
+# Keep the rest of the hardening; the sudo rule is scoped to that single command.
+NoNewPrivileges=no
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictRealtime=yes
 LockPersonality=yes
-ReadWritePaths=/var/lib/sentinel
+StateDirectory=sentinel
+StateDirectoryMode=0750
+# SQLite/lineage state lives in /var/lib/sentinel. The dashboard can also edit
+# rules.yaml/geo_rules.json via the admin API; /etc/sentinel is mode 1770
+# root:sentinel and only the hub-owned config files are group-writable, so a
+# compromised hub cannot replace sentinel.env or trusted_binaries.json.
+ReadWritePaths=/var/lib/sentinel /etc/sentinel
 
 [Install]
 WantedBy=multi-user.target

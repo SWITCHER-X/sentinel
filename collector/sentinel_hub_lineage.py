@@ -18,7 +18,10 @@ import urllib.request
 import functools
 import subprocess
 import threading
+import copy
+import atexit
 from collections import defaultdict
+from contextlib import closing
 from flask import Flask, request, jsonify, Response, send_file, abort, redirect, make_response
 
 app = Flask(__name__)
@@ -99,16 +102,23 @@ for _sec in REQUIRED_SECRETS:
 AGENT_KEY = os.getenv("SENTINEL_AGENT_KEY")
 _admin_user = os.getenv("SENTINEL_ADMIN_USER", "admin")
 _admin_pw = os.getenv("SENTINEL_ADMIN_PASSWORD")
-sa.ensure_user(_admin_user, _admin_pw)
+sa.ensure_user(_admin_user, _admin_pw, reset=True)
 
 PUBLIC_PATHS = ("/login", "/health", "/favicon.ico")   # /metrics needs auth, see _metrics_ok
 ADMIN_WRITE_PREFIXES = ("/api/v1/rules", "/api/v1/geo", "/api/v1/lineage/")
 OPEN_API = ("/api/v1/stats",)  # monitoring endpoints stay open (read-only counters)
 
 
+def _key_matches(provided: str) -> bool:
+    """Constant-time key check that is safe for non-ASCII/binary header values."""
+    if not provided or not AGENT_KEY:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8", "surrogateescape"),
+                               AGENT_KEY.encode("utf-8"))
+
+
 def _is_agent(req):
-    return hmac.compare_digest(
-        req.headers.get("X-Sentinel-Key", ""), AGENT_KEY or "")
+    return _key_matches(req.headers.get("X-Sentinel-Key", ""))
 
 
 def _session_ok(req):
@@ -123,8 +133,7 @@ def _metrics_ok(req):
     if os.getenv("SENTINEL_METRICS_PUBLIC") == "1":
         return True
     auth = req.headers.get("Authorization", "")
-    if AGENT_KEY and auth.startswith("Bearer ") and hmac.compare_digest(
-            auth[7:].encode(), AGENT_KEY.encode()):
+    if auth.startswith("Bearer ") and _key_matches(auth[7:]):
         return True
     return _is_agent(req) or _session_ok(req)
 
@@ -132,19 +141,20 @@ def _metrics_ok(req):
 # ─── Rate limiting for agent endpoints ───
 _telemetry_rate_limits: dict[str, list[float]] = {}
 _telemetry_rate_lock = threading.Lock()
-TELEMETRY_MAX_PER_MINUTE = 1000  # per agent key
+TELEMETRY_MAX_PER_MINUTE = int(os.getenv("SENTINEL_TELEMETRY_RATE", "60000"))
 
-def _check_telemetry_rate_limit(agent_key: str) -> bool:
-    """Return True if under limit, False if rate limited."""
+def _check_telemetry_rate_limit(agent_key: str, events: int = 1) -> bool:
+    """Return True if under limit, False if rate limited (events per minute)."""
     now = time.time()
+    events = max(1, int(events))
     with _telemetry_rate_lock:
         window_start = now - 60
         timestamps = _telemetry_rate_limits.get(agent_key, [])
         # Keep only timestamps within the last minute
         timestamps = [ts for ts in timestamps if ts > window_start]
-        if len(timestamps) >= TELEMETRY_MAX_PER_MINUTE:
+        if len(timestamps) + events > TELEMETRY_MAX_PER_MINUTE:
             return False
-        timestamps.append(now)
+        timestamps.extend([now] * events)
         _telemetry_rate_limits[agent_key] = timestamps
         return True
 
@@ -168,21 +178,117 @@ except Exception:
 
 
 # ─── Utility Functions ───
+_CONFIG_LOCK = threading.Lock()
+_RULES_CACHE: dict = {"path": None, "mtime": None, "data": None}
+_GEO_CACHE: dict = {"path": None, "mtime": None, "data": None}
+
+
+def _atomic_write(path: str, text: str) -> None:
+    """Write config next to its target and rename, so a crash cannot truncate it."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _validate_rules_doc(data):
+    if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
+        raise ValueError("rules config must be an object with a rules list")
+    actions = {"LOG", "ALERT", "KILL", "BLOCK", "QUARANTINE"}
+    severities = {"INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+    seen = set()
+    for rule in data["rules"]:
+        if not isinstance(rule, dict):
+            raise ValueError("each rule must be an object")
+        rid = rule.get("id")
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid in seen:
+            raise ValueError("each rule needs a unique integer id")
+        seen.add(rid)
+        if rule.get("action") not in actions:
+            raise ValueError(f"rule {rid}: invalid action")
+        if rule.get("severity") not in severities:
+            raise ValueError(f"rule {rid}: invalid severity")
+        for key in ("pattern", "binary_pattern", "name"):
+            if rule.get(key) is not None and not isinstance(rule[key], str):
+                raise ValueError(f"rule {rid}: {key} must be a string")
+        flags = rule.get("flags", 0)
+        if not isinstance(flags, int) or isinstance(flags, bool) or flags < 0:
+            raise ValueError(f"rule {rid}: flags must be a non-negative integer")
+    return data
+
+
+def _validate_geo_doc(data):
+    if not isinstance(data, dict):
+        raise ValueError("geo rules must be an object")
+    out = {}
+    for key in ("ALLOW", "BLOCK", "MONITOR"):
+        vals = data.get(key, [])
+        if not isinstance(vals, list) or any(
+                not isinstance(v, str) or len(v) != 2 or not v.isalpha() for v in vals):
+            raise ValueError(f"geo {key} must be a list of ISO-2 country codes")
+        out[key] = [v.upper() for v in vals]
+    return out
+
+
 def load_rules():
-    if not os.path.exists(RULES_FILE):
+    try:
+        mtime = os.path.getmtime(RULES_FILE)
+    except OSError:
         return {"version": "2.0", "rules": [], "trusted_lineages": [], "blocked_lineages": []}
-    with open(RULES_FILE, "r") as f:
-        return yaml.safe_load(f)
+    with _CONFIG_LOCK:
+        if (_RULES_CACHE["path"] == RULES_FILE and _RULES_CACHE["mtime"] == mtime
+                and _RULES_CACHE["data"] is not None):
+            return copy.deepcopy(_RULES_CACHE["data"])
+    with open(RULES_FILE, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    data = _validate_rules_doc(data)
+    with _CONFIG_LOCK:
+        _RULES_CACHE.update(path=RULES_FILE, mtime=mtime, data=copy.deepcopy(data))
+    return data
+
 
 def save_rules(data):
-    with open(RULES_FILE, "w") as f:
-        yaml.dump(data, f)
+    data = _validate_rules_doc(data)
+    _atomic_write(RULES_FILE, yaml.safe_dump(data, sort_keys=False))
+    with _CONFIG_LOCK:
+        _RULES_CACHE.update(path=None, mtime=None, data=None)
+
 
 def load_geo_rules():
-    if os.path.exists(GEO_RULES_FILE):
-        with open(GEO_RULES_FILE, "r") as f:
-            return json.load(f)
-    return {"ALLOW": [], "BLOCK": [], "MONITOR": []}
+    try:
+        mtime = os.path.getmtime(GEO_RULES_FILE)
+    except OSError:
+        return {"ALLOW": [], "BLOCK": [], "MONITOR": []}
+    with _CONFIG_LOCK:
+        if (_GEO_CACHE["path"] == GEO_RULES_FILE and _GEO_CACHE["mtime"] == mtime
+                and _GEO_CACHE["data"] is not None):
+            return copy.deepcopy(_GEO_CACHE["data"])
+    try:
+        with open(GEO_RULES_FILE, "r", encoding="utf-8") as f:
+            data = _validate_geo_doc(json.load(f))
+    except (OSError, ValueError):
+        return {"ALLOW": [], "BLOCK": [], "MONITOR": []}
+    with _CONFIG_LOCK:
+        _GEO_CACHE.update(path=GEO_RULES_FILE, mtime=mtime, data=copy.deepcopy(data))
+    return data
+
+
+def save_geo_rules(data):
+    data = _validate_geo_doc(data)
+    _atomic_write(GEO_RULES_FILE, json.dumps(data, indent=2))
+    with _CONFIG_LOCK:
+        _GEO_CACHE.update(path=None, mtime=None, data=None)
+    return data
 
 
 def load_lineage_db():
@@ -249,24 +355,65 @@ def save_lineage_db():
 
     # mirror lineage trees into SQLite (historical queries)
     try:
-        _c = sa.db()
         now = time.time()
-        for k, t in trees.items():
-            _c.execute(
-                "INSERT INTO lineages(lineage_id,host,root_pid,blocked,trusted,"
-                "threats,first_seen,last_seen,nodes) VALUES(?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(lineage_id) DO UPDATE SET host=excluded.host,"
-                "blocked=excluded.blocked,trusted=excluded.trusted,"
-                "threats=excluded.threats,last_seen=excluded.last_seen,"
-                "nodes=excluded.nodes",
-                (f"0x{k:016X}", t.get("host"), t.get("root_pid"),
-                 1 if t.get("blocked") else 0, 1 if t.get("trusted") else 0,
-                 t.get("threat_count", 0), t.get("first_seen", now),
-                 t.get("last_seen", now), json.dumps(t.get("nodes", {}), default=str)))
-        _c.commit()
-        _c.close()
+        with closing(sa.db()) as _c:
+            for k, t in trees.items():
+                _c.execute(
+                    "INSERT INTO lineages(lineage_id,host,root_pid,blocked,trusted,"
+                    "threats,first_seen,last_seen,nodes) VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(lineage_id) DO UPDATE SET host=excluded.host,"
+                    "blocked=excluded.blocked,trusted=excluded.trusted,"
+                    "threats=excluded.threats,last_seen=excluded.last_seen,"
+                    "nodes=excluded.nodes",
+                    (f"0x{k:016X}", t.get("host"), t.get("root_pid"),
+                     1 if t.get("blocked") else 0, 1 if t.get("trusted") else 0,
+                     t.get("threat_count", 0), t.get("first_seen", now),
+                     t.get("last_seen", now), json.dumps(t.get("nodes", {}), default=str)))
+            _c.commit()
     except Exception as _e:
         print(f"[-] lineage sqlite mirror failed: {_e}", flush=True)
+
+
+_LINEAGE_PERSIST_LOCK = threading.Lock()
+_last_lineage_persist = 0.0
+LINEAGE_PERSIST_INTERVAL = float(os.getenv("SENTINEL_LINEAGE_SAVE_INTERVAL", "5"))
+MAINTENANCE_INTERVAL = float(os.getenv("SENTINEL_MAINTENANCE_INTERVAL", "300"))
+EVENT_RETENTION_DAYS = float(os.getenv("SENTINEL_EVENT_RETENTION_DAYS", "14"))
+LINEAGE_RETENTION_HOURS = float(os.getenv("SENTINEL_LINEAGE_RETENTION_HOURS", "24"))
+LINEAGE_MEMORY_MAX = int(os.getenv("SENTINEL_LINEAGE_MEMORY_MAX", "5000"))
+_last_maintenance = 0.0
+
+
+def _maintain() -> None:
+    """Prune stale in-memory/Redis trees and old SQLite rows, then checkpoint."""
+    now = time.time()
+    keep = STATE.get_blocked_lineages() | STATE.get_trusted_lineages()
+    STATE.prune_lineage_trees(now - LINEAGE_RETENTION_HOURS * 3600,
+                              LINEAGE_MEMORY_MAX, keep)
+    retention = EVENT_RETENTION_DAYS * 86400
+    sa.prune_events(retention)
+    sa.prune_auxiliary(retention)
+
+
+def _persist_lineage(force: bool = False) -> None:
+    """Save the lineage snapshot, coalescing the per-event storm into one write."""
+    global _last_lineage_persist
+    now = time.time()
+    if not force and _last_lineage_persist and now - _last_lineage_persist < LINEAGE_PERSIST_INTERVAL:
+        return
+    with _LINEAGE_PERSIST_LOCK:
+        if (not force and _last_lineage_persist
+                and time.time() - _last_lineage_persist < LINEAGE_PERSIST_INTERVAL):
+            return
+        save_lineage_db()
+        _last_lineage_persist = time.time()
+    global _last_maintenance
+    if time.time() - _last_maintenance >= MAINTENANCE_INTERVAL:
+        _last_maintenance = time.time()
+        try:
+            _maintain()
+        except Exception as _e:
+            print(f"[-] maintenance failed: {_e}", flush=True)
 
 
 def get_country(ip):
@@ -278,7 +425,10 @@ def get_country(ip):
         return "UNKNOWN"
 
 def is_blocked_country(ip):
-    geo = load_geo_rules()
+    try:
+        geo = load_geo_rules()
+    except Exception:
+        return False
     country = get_country(ip)
     return country in geo.get("BLOCK", [])
 
@@ -289,8 +439,17 @@ def telegram_enabled():
                 and "YOUR_BOT_TOKEN" not in TELEGRAM_BOT_TOKEN)
 
 
+TELEGRAM_ALERT_TYPES = {"EXEC_THREAT", "NETWORK_THREAT", "FILE_THREAT",
+                        "KERNEL_ALERT", "GEO_BLOCK"}
+
+
+def telegram_should_send(data) -> bool:
+    """Only real detections go to a chat; benign telemetry stays in the UI."""
+    return isinstance(data, dict) and data.get("type") in TELEGRAM_ALERT_TYPES
+
+
 def send_telegram_alert(data):
-    if not telegram_enabled():
+    if not telegram_enabled() or not telegram_should_send(data):
         return
     # lineage_id may arrive as int or 0x-hex string (wire format) — format safely
     _lid = data.get("lineage_id")
@@ -314,13 +473,18 @@ def send_telegram_alert(data):
         f"*Binary:* `{data.get('binary') or data.get('filename')}`\n"
         f"*Cmdline:* `{data.get('cmdline')}`"
     )
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        payload = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"}).encode('utf-8')
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=3)
-    except Exception as e:
-        print(f"[-] Telegram dispatch error: {e}", flush=True)
+    def _send():
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+            # Plain text: cmdlines are attacker-controlled and Markdown is not escaped.
+            payload = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": msg}).encode("utf-8")
+            req = urllib.request.Request(url, data=payload,
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=3)
+        except Exception as e:
+            print(f"[-] Telegram dispatch error: {e}", flush=True)
+
+    threading.Thread(target=_send, daemon=True).start()
 
 
 def _norm_lineage_id(x):
@@ -349,7 +513,10 @@ def update_lineage_tree(data):
     ppid = _norm_lineage_id(data.get("ppid"))
     comm = data.get("comm")
     binary = data.get("binary") or data.get("filename")
-    recv_at = data.get("received_at", time.time())
+    try:
+        recv_at = float(data.get("received_at", time.time()))
+    except (TypeError, ValueError):
+        recv_at = time.time()
 
     blocked = STATE.get_blocked_lineages()
     trusted = STATE.get_trusted_lineages()
@@ -394,7 +561,7 @@ def update_lineage_tree(data):
             tree["trusted"] = True
 
     STATE.update_lineage_tree(lineage_id, _apply)
-    save_lineage_db()
+    _persist_lineage()
 
 
 def get_lineage_stats():
@@ -480,9 +647,16 @@ def login_page():
 @app.route("/api/v1/login", methods=["POST"])
 def api_login():
     ip = _client_ip()
-    body = request.get_json(silent=True) or {}
-    username = (body.get("username") or "").strip()
-    password = body.get("password") or ""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid request"}), 400
+    username = body.get("username")
+    password = body.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return jsonify({"error": "invalid request"}), 400
+    username = username.strip()
+    if not username or len(username) > 64 or len(password) > sa.MAX_PASSWORD_LEN:
+        return jsonify({"error": "invalid request"}), 400
 
     allowed, retry = sa.login_attempts(ip, username)
     if not allowed:
@@ -525,11 +699,20 @@ def _session_and_security_headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     if request.path in ("/api/v1/login", "/api/v1/logout"):
         return resp
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
     token = request.cookies.get(SESSION_COOKIE, "")
     if token:
-        claims = sa.session_claims(token)
-        if claims and time.time() - claims["iat"] >= sa.SESSION_REFRESH_AFTER:
-            _set_session_cookie(resp, sa.session_create(claims.get("sub") or "admin"))
+        refreshed = sa.session_refresh(token)
+        if refreshed and refreshed != token:
+            _set_session_cookie(resp, refreshed)
     return resp
 
 
@@ -582,7 +765,8 @@ def api_mode():
     tok = request.cookies.get("sentinel_session", "")
     if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
         return jsonify({"error": "forbidden"}), 403
-    mode = (request.json or {}).get("mode")
+    body = request.get_json(silent=True)
+    mode = body.get("mode") if isinstance(body, dict) else None
     if mode not in ("learn", "enforce"):
         return jsonify({"error": "mode must be learn|enforce"}), 400
     STATE.set_mode(mode)
@@ -603,7 +787,9 @@ def api_allowlist():
     # mutations require admin session + CSRF
     if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
         return jsonify({"error": "forbidden"}), 403
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid JSON body"}), 400
     try:
         if request.method == "POST":
             sa.allowlist_add(body.get("tier", ""), body.get("value", ""),
@@ -622,63 +808,96 @@ def telemetry():
         if not _is_agent(request):
             return jsonify({"error": "unauthorized"}), 401
 
-        # Rate limit per agent key
         agent_key = request.headers.get("X-Sentinel-Key", "")
-        if not _check_telemetry_rate_limit(agent_key):
+        payload = request.get_json(silent=True)
+        if isinstance(payload, list):
+            events = [e for e in payload if isinstance(e, dict)][:500]
+            if not events:
+                return jsonify({"error": "empty batch"}), 400
+        elif isinstance(payload, dict):
+            events = [payload]
+        else:
+            return jsonify({"error": "invalid JSON body"}), 400
+
+        if not _check_telemetry_rate_limit(agent_key, len(events)):
             return jsonify({"error": "rate limited"}), 429
 
-        data = request.json or {}
+        accepted = 0
+        rows = []
+        for data in events:
+            row = _ingest_event(data)
+            if row is not None:
+                rows.append(row)
+                accepted += 1
+        _persist_event_rows(rows)
+        if len(events) == 1:
+            return jsonify({"status": "acknowledged",
+                            "timestamp": events[0]["received_at"]}), 200
+        return jsonify({"status": "acknowledged", "accepted": accepted}), 200
+
+    return jsonify([_wire_event(e) for e in STATE.get_telemetry_logs()])
+
+
+def _ingest_event(data: dict):
+    """Apply one telemetry event: node/lineage bookkeeping, store, notify.
+    Returns the SQLite row tuple for the caller to commit in one batch."""
+    if not isinstance(data, dict):
+        return None
+    try:
+        data["received_at"] = float(data.get("received_at", time.time()))
+    except (TypeError, ValueError):
         data["received_at"] = time.time()
 
-        # Geo-blocking check
-        if data.get("type") == "NETWORK_THREAT" or data.get("daddr"):
-            daddr = data.get("daddr")
-            if daddr and is_blocked_country(daddr):
-                data["type"] = "GEO_BLOCK"
-                data["action"] = "BLOCK"
-                data["severity"] = "HIGH"
-                data["rule_id"] = "GEO_BLOCK"
-                data["rule_name"] = f"Blocked Country: {get_country(daddr)}"
+    # Geo-blocking check (use the printable IPv4/IPv6 form; the packed int is not
+    # accepted by GeoIP readers).
+    if data.get("type") == "NETWORK_THREAT" or data.get("daddr") or data.get("daddr_str"):
+        daddr = data.get("daddr_str") or data.get("daddr")
+        if daddr and is_blocked_country(str(daddr)):
+            country = get_country(str(daddr))
+            data["type"] = "GEO_BLOCK"
+            data["action"] = "ALERT"   # geo policy is a triage tag, not enforced
+            data["severity"] = "HIGH"
+            data["rule_id"] = "GEO_BLOCK"
+            data["rule_name"] = f"Blocked Country: {country}"
+            data["country"] = country
 
-        # Node tracking
-        node_id = data.get("node_id", request.remote_addr)
-        STATE.update_connected_node(node_id, {
-            "last_seen": time.time(),
-            "ip": request.remote_addr,
-            "status": "HEALTHY",
-        })
+    node_id = str(data.get("node_id") or request.remote_addr or "unknown")[:128]
+    data["node_id"] = node_id
+    STATE.update_connected_node(node_id, {
+        "last_seen": time.time(),
+        "ip": request.remote_addr,
+        "status": "HEALTHY",
+    })
 
-        # Update lineage tree
-        update_lineage_tree(data)
+    update_lineage_tree(data)
+    seq = STATE.append_telemetry(data)
 
-        # Store telemetry with a monotonic sequence for SSE delivery
-        seq = STATE.append_telemetry(data)
+    row = (seq, data.get("received_at"), data.get("type"),
+           data.get("severity"), data.get("rule_id"),
+           json.dumps(data.get("mitre", [])), data.get("pid"),
+           data.get("ppid"), str(data.get("lineage_id") or ""),
+           data.get("comm"), data.get("binary") or data.get("filename"),
+           data.get("cmdline"), data.get("user"), data.get("host"),
+           1 if data.get("killed") else 0, data.get("action", "LOG"),
+           json.dumps(data, default=str))
+    send_telegram_alert(data)
+    return row
 
-        # Persist (SQLite) — best-effort, ingestion never fails on DB issues
-        try:
-            _c = sa.db()
-            _c.execute(
+
+def _persist_event_rows(rows) -> None:
+    """Persist a whole ingested batch in one SQLite transaction (best-effort)."""
+    if not rows:
+        return
+    try:
+        with closing(sa.db()) as _c:
+            _c.executemany(
                 "INSERT INTO events(seq,ts,type,severity,rule_id,mitre,pid,ppid,"
                 "lineage_id,comm,binary,cmdline,user,host,killed,action,raw) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (seq, data.get("received_at"), data.get("type"),
-                 data.get("severity"), data.get("rule_id"),
-                 json.dumps(data.get("mitre", [])), data.get("pid"),
-                 data.get("ppid"), str(data.get("lineage_id") or ""),
-                 data.get("comm"), data.get("binary") or data.get("filename"),
-                 data.get("cmdline"), data.get("user"), data.get("host"),
-                 1 if data.get("killed") else 0, data.get("action", "LOG"),
-                 json.dumps(data, default=str)))
+                rows)
             _c.commit()
-            _c.close()
-        except Exception as _e:
-            print(f"[-] event persist failed: {_e}", flush=True)
-
-        # Alert
-        send_telegram_alert(data)
-        return jsonify({"status": "acknowledged", "timestamp": data["received_at"]}), 200
-
-    return jsonify([_wire_event(e) for e in STATE.get_telemetry_logs()])
+    except Exception as _e:
+        print(f"[-] event persist failed: {_e}", flush=True)
 
 
 
@@ -777,6 +996,21 @@ def _parse_lineage_id(lid):
     decimal."""
     return _norm_lineage_id(lid)
 
+
+def _lineage_subtree_ids(root_id: int) -> set:
+    """root_id plus every registered descendant lineage (transitive)."""
+    trees = STATE.get_lineage_trees()
+    ids = {root_id}
+    changed = True
+    while changed:
+        changed = False
+        for lid, tree in trees.items():
+            if lid not in ids and tree.get("parent_lineage_id") in ids:
+                ids.add(lid)
+                changed = True
+    return ids
+
+
 @app.route("/api/v1/lineage/<string:lid>", methods=["GET"])
 def get_lineage(lid):
     """Get specific lineage tree"""
@@ -790,7 +1024,7 @@ def get_lineage(lid):
 
 @app.route("/api/v1/lineage/<string:lid>/block", methods=["POST"])
 def block_lineage(lid):
-    """Block entire lineage - records intent for the agent to pick up."""
+    """Block a lineage subtree - records intent for the agent to pick up."""
     tok = request.cookies.get("sentinel_session", "")
     if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
         return jsonify({"error": "forbidden"}), 403
@@ -799,15 +1033,14 @@ def block_lineage(lid):
     if lineage_id is None:
         return jsonify({"error": "invalid lineage id"}), 400
 
-    STATE.add_blocked_lineage(lineage_id)
+    ids = _lineage_subtree_ids(lineage_id)
+    for cid in ids:
+        STATE.add_blocked_lineage(cid)
+        STATE.remove_trusted_lineage(cid)
+        STATE.update_lineage_tree(cid, lambda t: t.update(blocked=True, trusted=False))
+        _admin_unblock_remove(cid)
     _admin_block_add(lineage_id)
-    STATE.update_lineage_tree(lineage_id, lambda t: t.__setitem__("blocked", True))
-    # Block direct child lineages too
-    for child_id, tree in STATE.get_lineage_trees().items():
-        if tree.get("parent_lineage_id") == lineage_id:
-            STATE.add_blocked_lineage(child_id)
-            STATE.update_lineage_tree(child_id, lambda t: t.__setitem__("blocked", True))
-    save_lineage_db()
+    _persist_lineage(force=True)
     sa.audit("admin", "lineage.block", f"{lineage_id:#x}")
     return jsonify({"status": "blocked", "lineage_id": f"0x{lineage_id:016X}"})
 
@@ -823,11 +1056,13 @@ def unblock_lineage(lid):
     if lineage_id is None:
         return jsonify({"error": "invalid lineage id"}), 400
 
-    STATE.remove_blocked_lineage(lineage_id)
+    ids = _lineage_subtree_ids(lineage_id)
+    for cid in ids:
+        STATE.remove_blocked_lineage(cid)
+        STATE.update_lineage_tree(cid, lambda t: t.__setitem__("blocked", False))
     _admin_block_remove(lineage_id)
     _admin_unblock_add(lineage_id)
-    STATE.update_lineage_tree(lineage_id, lambda t: t.__setitem__("blocked", False))
-    save_lineage_db()
+    _persist_lineage(force=True)
     sa.audit("admin", "lineage.unblock", f"{lineage_id:#x}")
     return jsonify({"status": "unblocked", "lineage_id": f"0x{lineage_id:016X}"})
 
@@ -843,11 +1078,38 @@ def trust_lineage(lid):
     if lineage_id is None:
         return jsonify({"error": "invalid lineage id"}), 400
 
-    STATE.add_trusted_lineage(lineage_id)
-    STATE.update_lineage_tree(lineage_id, lambda t: t.__setitem__("trusted", True))
-    save_lineage_db()
+    ids = _lineage_subtree_ids(lineage_id)
+    for cid in ids:
+        STATE.remove_blocked_lineage(cid)
+        STATE.add_trusted_lineage(cid)
+        STATE.update_lineage_tree(cid, lambda t: t.update(trusted=True, blocked=False))
+        _admin_unblock_remove(cid)
+    _admin_block_remove(lineage_id)
+    _admin_unblock_add(lineage_id)
+    _persist_lineage(force=True)
     sa.audit("admin", "lineage.trust", f"{lineage_id:#x}")
     return jsonify({"status": "trusted", "lineage_id": f"0x{lineage_id:016X}"})
+
+
+@app.route("/api/v1/lineage/<string:lid>/untrust", methods=["POST"])
+def untrust_lineage(lid):
+    """Remove an operator trust; alerts resume on the next event."""
+    tok = request.cookies.get("sentinel_session", "")
+    if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
+        return jsonify({"error": "forbidden"}), 403
+
+    lineage_id = _parse_lineage_id(lid)
+    if lineage_id is None:
+        return jsonify({"error": "invalid lineage id"}), 400
+
+    ids = _lineage_subtree_ids(lineage_id)
+    for cid in ids:
+        STATE.remove_trusted_lineage(cid)
+        STATE.update_lineage_tree(cid, lambda t: t.__setitem__("trusted", False))
+    _persist_lineage(force=True)
+    sa.audit("admin", "lineage.untrust", f"{lineage_id:#x}")
+    return jsonify({"status": "untrusted", "lineage_id": f"0x{lineage_id:016X}"})
+
 
 @app.route("/api/v1/rules", methods=["GET", "POST"])
 def handle_rules():
@@ -855,11 +1117,13 @@ def handle_rules():
         tok = request.cookies.get("sentinel_session", "")
         if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
             return jsonify({"error": "forbidden"}), 403
-        new_rules = request.json
+        new_rules = request.get_json(silent=True)
         try:
             save_rules(new_rules)
             sa.audit("admin", "rules.update", "")
             return jsonify({"status": "updated", "rules": new_rules}), 200
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         except Exception as e:
             return jsonify({"error": str(e)}), 500
     return jsonify(load_rules())
@@ -870,9 +1134,10 @@ def handle_geo():
         tok = request.cookies.get("sentinel_session", "")
         if not (sa.session_verify(tok) and sa.csrf_verify(tok, request.headers.get("X-CSRF-Token", ""))):
             return jsonify({"error": "forbidden"}), 403
-        geo = request.json
-        with open(GEO_RULES_FILE, "w") as f:
-            json.dump(geo, f, indent=2)
+        try:
+            geo = save_geo_rules(request.get_json(silent=True))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         sa.audit("admin", "geo.update", "")
         return jsonify({"status": "updated", "geo": geo}), 200
     return jsonify(load_geo_rules())
@@ -926,19 +1191,36 @@ def _wire_event(evt):
         e["parent_lineage_id"] = f"0x{plid:016X}"
     return e
 
+STREAM_KEEPALIVE_SECONDS = float(os.getenv("SENTINEL_STREAM_KEEPALIVE", "15"))
+STREAM_MAX_BACKLOG = int(os.getenv("SENTINEL_STREAM_BACKLOG", "1000"))
+STREAM_MAX_CLIENTS = int(os.getenv("SENTINEL_STREAM_MAX_CLIENTS", "4"))
+_STREAM_SLOTS = threading.BoundedSemaphore(max(1, STREAM_MAX_CLIENTS))
+
 @app.route("/api/v1/stream")
 def event_stream():
+    if not _STREAM_SLOTS.acquire(blocking=False):
+        return jsonify({"error": "too many live console streams"}), 503
+
     def generate():
         last_seq = 0
-        while True:
-            # Deliver every event newer than last_seq (newest-first from backend).
-            # Survives ring wrap: delivery keys off _seq, not length.
-            fresh = [e for e in STATE.get_telemetry_logs() if e.get("_seq", 0) > last_seq]
-            for evt in reversed(fresh):  # oldest-first
-                last_seq = evt["_seq"]
-                yield f"data: {json.dumps(_wire_event(evt))}\n\n"
-            time.sleep(0.3)
-    return Response(generate(), mimetype="text/event-stream")
+        try:
+            while True:
+                # Deliver every event newer than last_seq (newest-first from backend).
+                # Survives ring wrap: delivery keys off _seq, not length.
+                fresh = STATE.get_telemetry_since(last_seq)
+                if len(fresh) > STREAM_MAX_BACKLOG:
+                    fresh = fresh[-STREAM_MAX_BACKLOG:]  # skip old backlog, keep newest
+                for evt in fresh:  # oldest-first
+                    last_seq = evt["_seq"]
+                    yield f"data: {json.dumps(_wire_event(evt))}\n\n"
+                if not STATE.wait_for_telemetry(last_seq, timeout=STREAM_KEEPALIVE_SECONDS):
+                    yield ": keepalive\n\n"
+        finally:
+            _STREAM_SLOTS.release()
+    resp = Response(generate(), mimetype="text/event-stream")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
 
 
 
@@ -958,13 +1240,11 @@ def health_check():
     checks = STATE.health_check()
     checks.setdefault("checks", {})
 
-    # Check database
+    # Check the actual state database (WAL SQLite), not just the JSON mirror.
     try:
-        with open(LINEAGE_DB_FILE, 'r') as f:
-            json.load(f)
+        with closing(sa.db()) as c:
+            c.execute("SELECT 1 FROM events LIMIT 1").fetchone()
         checks["checks"]["database"] = {"status": "ok", "writable": True}
-    except FileNotFoundError:
-        checks["checks"]["database"] = {"status": "ok", "writable": True, "note": "no snapshot yet"}
     except Exception as e:
         checks["checks"]["database"] = {"status": "failed", "error": str(e)}
         checks["status"] = "degraded"
@@ -1010,9 +1290,11 @@ def metrics():
         severity_counts[log.get("severity", "UNKNOWN")] += 1
 
     for event_type, count in event_types.items():
-        lines.append(f'sentinel_events_type{{type="{event_type}"}} {count}')
+        label = str(event_type).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        lines.append(f'sentinel_events_type{{type="{label}"}} {count}')
     for severity, count in severity_counts.items():
-        lines.append(f'sentinel_events_severity{{severity="{severity}"}} {count}')
+        label = str(severity).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        lines.append(f'sentinel_events_severity{{severity="{label}"}} {count}')
 
     return Response("\n".join(lines), mimetype="text/plain")
 
@@ -1024,8 +1306,48 @@ def metrics():
 #   • SENTINEL_REDIS_URL set   → shared state. Scale workers freely:
 #       gunicorn -w 4 --threads 8 -b 0.0.0.0:5000 sentinel_hub_lineage:app
 
+_BOOTSTRAPPED = False
+
+
+def _bootstrap_state() -> None:
+    """Load persisted mode + lineage snapshot once. Runs under gunicorn too."""
+    global _BOOTSTRAPPED
+    if _BOOTSTRAPPED:
+        return
+    _BOOTSTRAPPED = True
+    try:
+        mode = sa.meta_get("mode")
+    except Exception:
+        mode = None
+    if mode in ("learn", "enforce"):
+        STATE.set_mode(mode)
+    else:
+        default_mode = os.getenv("SENTINEL_DEFAULT_MODE", "learn")
+        STATE.set_mode(default_mode if default_mode in ("learn", "enforce") else "learn")
+    try:
+        load_lineage_db()
+    except Exception as e:
+        print(f"[-] lineage snapshot load failed: {e}", flush=True)
+    try:
+        for lid in _admin_blocked():
+            STATE.add_blocked_lineage(lid)
+            STATE.update_lineage_tree(lid, lambda t: t.__setitem__("blocked", True))
+    except Exception as e:
+        print(f"[-] operator block restore failed: {e}", flush=True)
+
+
+def _save_on_exit() -> None:
+    try:
+        save_lineage_db()
+    except Exception:
+        pass
+
+
+_bootstrap_state()
+atexit.register(_save_on_exit)
+
+
 if __name__ == "__main__":
-    load_lineage_db()
     _port = int(os.getenv("SENTINEL_PORT", "5000"))
     _host = os.getenv("SENTINEL_BIND", "127.0.0.1")
     print(f"[*] Project SENTINEL Hub & SOC Web UI online at http://{_host}:{_port}...")

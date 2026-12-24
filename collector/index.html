@@ -345,6 +345,11 @@ body.mode-investigation .feed-head .h-host { display: none; }
   border-top: 1px solid var(--line); background: var(--surface);
 }
 .footer-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.footer-btn {
+  background: none; border: 1px solid transparent; border-radius: 3px; padding: 2px 5px;
+  color: var(--ink-faint); font: inherit; font-size: var(--fs-2xs); cursor: pointer;
+}
+.footer-btn:hover, .footer-btn:focus-visible { color: var(--ink); background: var(--raised); border-color: var(--line); }
 .status-line { color: var(--ink-faint); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .palette-hint {
   display: inline-flex; align-items: center; gap: 6px;
@@ -551,6 +556,7 @@ kbd {
   .rail.open { width: min(var(--rail-w), 84vw); }
   .event-row, .feed-head { grid-template-columns: 62px 60px minmax(0, 1fr); }
   .event-row .ev-host, .event-row .ev-proc, .feed-head .h-host, .feed-head .h-proc { display: none; }
+  .feed-head .h-rule, .feed-head .h-pid, .feed-head .h-lineage { display: none; }
   body.mode-investigation .event-row { grid-template-columns: 62px 60px minmax(0, 1fr); }
   body.mode-investigation .event-row .ev-rule,
   body.mode-investigation .event-row .ev-pid,
@@ -605,7 +611,7 @@ kbd {
       <span class="dot" aria-hidden="true"></span>
       <span>Offline</span>
     </span>
-    <button id="mode-badge" class="pill-mode" data-mode="enforce" title="Enforcement state: click to switch learn/enforce">enforcing</button>
+    <button id="mode-badge" class="pill-mode" data-mode="learn" title="Enforcement state: click to switch learn/enforce">learning</button>
     <button id="view-mode-toggle" class="text-btn" aria-pressed="false" title="Normal: scan. Investigation: full detail, graph and inspector (I).">Investigate</button>
     <button id="density-toggle" class="icon-btn hidden" aria-hidden="true" tabindex="-1"></button>
     <button id="theme-toggle" data-theme-toggle class="icon-btn" aria-label="Toggle theme" title="Toggle theme (Ctrl+T)">
@@ -633,6 +639,9 @@ kbd {
   </aside>
 
   <main data-main class="feed">
+    <div class="feed-head" data-feed-head aria-hidden="true">
+      <span>Time</span><span>Severity</span><span>Process</span><span>Summary</span><span class="h-host">Host</span>
+    </div>
     <div class="timeline" id="timeline-container" data-timeline-container role="list" aria-label="Event feed" tabindex="0">
       <div id="timeline-rows" data-timeline-rows style="position: relative;"></div>
       <div id="timeline-empty" data-timeline-empty class="empty hidden">
@@ -678,10 +687,11 @@ kbd {
     <span id="status-text" data-status-text class="status-line">Offline · no telemetry yet</span>
   </div>
   <div class="footer-left">
-    <span id="act-export" data-act-export role="button" tabindex="0" class="hidden"></span>
-    <span id="act-clear" data-act-clear class="hidden"></span>
-    <span id="act-block-all" data-act-block-all class="hidden"></span>
-    <span id="act-refresh" data-act-refresh class="hidden"></span>
+    <button id="act-export" data-act-export class="footer-btn" title="Export visible events (E)">Export</button>
+    <button id="act-clear" data-act-clear class="footer-btn" title="Clear the local event view">Clear view</button>
+    <button id="act-block-all" data-act-block-all class="footer-btn" title="Block every lineage with threats">Block threats</button>
+    <button id="act-refresh" data-act-refresh class="footer-btn" title="Refresh all data (R)">Refresh</button>
+    <button id="act-update" data-act-update class="footer-btn" title="Install updates from git">Update</button>
   </div>
 </footer>
 

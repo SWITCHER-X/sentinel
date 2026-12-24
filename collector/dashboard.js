@@ -33,7 +33,7 @@ class SentinelDashboard {
       detailLineageId: null,
       searchQuery: '',
       csrf: '',
-      mode: 'enforce'
+      mode: 'learn'
     };
 
     this.API_BASE = '/api/v1';
@@ -142,7 +142,6 @@ class SentinelDashboard {
       if (k === 'class') node.className = v;
       else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
       else if (k === 'text') node.textContent = v;
-      else if (k === 'html') node.innerHTML = v;
       else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
       else if (k === 'dataset') Object.assign(node.dataset, v);
       else node.setAttribute(k, v);
@@ -161,7 +160,9 @@ class SentinelDashboard {
 
   esc(s) {
     if (s == null) return '';
-    return String(s).replace(/[&<>"']/g, c => ({ '&': '&', '<': '<', '>': '>', '"': '"', "'": '&#39;' }[c]));
+    return String(s).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
   }
 
   // ─── Theme ───
@@ -226,8 +227,21 @@ class SentinelDashboard {
         : 'Normal: scan the feed. Click for investigation detail (I).';
     }
 
+    this.renderFeedHead();
     this.renderTimeline();
     if (!silent) this.showToast(inv ? 'Investigation mode' : 'Normal mode', 'info');
+  }
+
+  renderFeedHead() {
+    const head = this.$('[data-feed-head]');
+    if (!head) return;
+    const labels = this.state.viewMode === 'investigation'
+      ? ['Time', 'Severity', 'Process', 'Rule', 'PID', 'Lineage', 'Summary']
+      : ['Time', 'Severity', 'Process', 'Summary', 'Host'];
+    head.replaceChildren(...labels.map(label => {
+      const cls = { Process: 'h-proc', Host: 'h-host', Rule: 'h-rule', PID: 'h-pid', Lineage: 'h-lineage' }[label] || '';
+      return this.el('span', { class: cls, text: label });
+    }));
   }
 
   toggleViewMode() {
@@ -250,13 +264,36 @@ class SentinelDashboard {
   }
 
   toggleSidebar() {
-    this.state.sidebarCollapsed = !this.state.sidebarCollapsed;
     const sb = this.els.sidebar;
+    const mobile = window.matchMedia('(max-width: 760px)').matches;
+    const btn = this.$('#sidebar-toggle');
+    if (mobile && sb) {
+      const open = !sb.classList.contains('open');
+      sb.classList.toggle('open', open);
+      sb.style.width = '';
+      sb.style.overflow = '';
+      sb.style.borderRightWidth = '';
+      this.state.sidebarCollapsed = !open;
+      btn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        setTimeout(() => document.addEventListener('click', (ev) => {
+          if (!sb.contains(ev.target) && !ev.target.closest?.('#sidebar-toggle')) {
+            sb.classList.remove('open');
+            this.state.sidebarCollapsed = true;
+            btn?.setAttribute('aria-expanded', 'false');
+          }
+        }, { once: true }), 0);
+      }
+      return;
+    }
+    this.state.sidebarCollapsed = !this.state.sidebarCollapsed;
     if (sb) {
+      sb.classList.remove('open');
       sb.style.width = this.state.sidebarCollapsed ? '0' : 'var(--sidebar-w)';
       sb.style.overflow = this.state.sidebarCollapsed ? 'hidden' : '';
       sb.style.borderRightWidth = this.state.sidebarCollapsed ? '0' : '1px';
     }
+    btn?.setAttribute('aria-expanded', this.state.sidebarCollapsed ? 'false' : 'true');
     try { localStorage.setItem('sentinel-sidebar', this.state.sidebarCollapsed ? '1' : '0'); } catch (e) {}
   }
 
@@ -355,15 +392,21 @@ class SentinelDashboard {
     }
 
     if (this.matchesFilter(log)) {
+      if (this.state.selectedIndex >= 0) this.state.selectedIndex += 1;
       this.insertTimelineRow(log, 0);
     }
 
     this.updateLiveCounters();
     this.announceEvent(log);
+    this.debounce('hostSelect', () => this.updateHostSelect(), 250);
 
     if (log.killed || log.action === 'KILL' || log.severity === 'CRITICAL') {
-      const action = log.killed || log.action === 'KILL' ? 'SIGKILL' : log.severity;
-      this.showToast(`${action}: ${log.rule_id || log.type} — ${log.comm || 'unknown proc'}`, log.killed ? 'error' : 'warning');
+      const now = Date.now();
+      if (now - (this._lastAlertToast || 0) > 1500) {
+        this._lastAlertToast = now;
+        const action = log.killed || log.action === 'KILL' ? 'SIGKILL' : log.severity;
+        this.showToast(`${action}: ${log.rule_id || log.type} — ${log.comm || 'unknown proc'}`, log.killed ? 'error' : 'warning');
+      }
     }
   }
 
@@ -374,7 +417,7 @@ class SentinelDashboard {
     } catch (e) { /* unauthenticated → api() redirects */ }
     try {
       const m = await (await fetch(`${this.API_BASE}/mode`)).json();
-      this.setModeBadge(m.mode || 'enforce');
+      this.setModeBadge(m.mode || 'learn');
     } catch (e) {}
   }
 
@@ -434,6 +477,14 @@ class SentinelDashboard {
 
   async toggleMode() {
     const next = this.state.mode === 'enforce' ? 'learn' : 'enforce';
+    if (next === 'enforce') {
+      const ok = confirm(
+        'Switch to ENFORCE mode?\n\n' +
+        'KILL rules will terminate matching processes (the offending process ' +
+        'subtree). Switch back to learning at any time.'
+      );
+      if (!ok) return;
+    }
     try {
       const r = await this.api('/mode', { method: 'POST', body: JSON.stringify({ mode: next }) });
       this.setModeBadge(r.mode);
@@ -488,6 +539,8 @@ class SentinelDashboard {
       this.renderSidebar();
       this.renderGraph();
       this.updateHostTree();
+      this.updateHostSelect();
+      this.updateStatusText(this.state.stats || {});
     } catch (e) {
       console.warn('lineage fetch failed:', e.message);
     }
@@ -500,6 +553,7 @@ class SentinelDashboard {
       if (this.state.rawLogs.length > this.MAX_LOGS) this.state.rawLogs.length = this.MAX_LOGS;
       this.state.rawLogs.forEach(l => { if (!l.received_at) l.received_at = l.ts || (Date.now() / 1000); });
       this.renderTimeline();
+      this.updateHostSelect();
     } catch (e) {
       console.warn('telemetry fetch failed:', e.message);
     }
@@ -526,12 +580,19 @@ class SentinelDashboard {
     const evRate = data.events_per_sec ?? this.estimateEventRate();
     const crit = data.critical_threats ?? 0;
     const conn = { LIVE: 'Live', CONNECTING: 'Connecting', RECONNECTING: 'Reconnecting', DEGRADED: 'Degraded', OFFLINE: 'Offline' }[this.state.connStatus] || 'Offline';
+    const now = Date.now() / 1000;
+    const latest = this.state.rawLogs.length
+      ? Math.max(...this.state.rawLogs.slice(0, 50).map(l => Number(l.received_at || l.ts || 0)).filter(Boolean))
+      : 0;
+    const stale = latest && (now - latest) > 300
+      ? `last event ${this.fmtAge(latest)}` : null;
     el.textContent = [
       conn,
       `${evRate} events/min`,
       `${hosts} host${hosts !== 1 ? 's' : ''}`,
       `${lineages} lineage${lineages !== 1 ? 's' : ''}`,
-      crit ? `${crit} critical` : null
+      crit ? `${crit} critical` : null,
+      stale
     ].filter(Boolean).join(' · ');
   }
 
@@ -547,6 +608,14 @@ class SentinelDashboard {
 
   // ─── Filters ───
   matchesFilter(log) {
+    const range = this.state.timeRange;
+    if (range && range !== 'live') {
+      const hours = { '1h': 1, '6h': 6, '24h': 24 }[range];
+      if (hours) {
+        const ts = Number(log.received_at || log.ts || 0);
+        if (ts && ts < (Date.now() / 1000) - hours * 3600) return false;
+      }
+    }
     const active = this.state.activeFilters;
     if (active.has('ALL') || active.size === 0) return this.matchHost(log);
     for (const f of active) {
@@ -683,6 +752,7 @@ class SentinelDashboard {
 
   setHostFilter(host) {
     this.state.selectedHost = host;
+    if (this.els.hostSelect) this.els.hostSelect.value = host;
     this.renderTimeline();
     this.updateStatusText(this.state.stats || {});
   }
@@ -765,8 +835,7 @@ class SentinelDashboard {
   buildTimelineRow(log, index) {
     const sev = (log.severity || 'INFO').toUpperCase();
     const inv = this.state.viewMode === 'investigation';
-    const killed = !!(log.killed || log.action === 'KILL' ||
-      (log.type === 'EXEC_THREAT' && log.killed !== false && sev === 'CRITICAL'));
+    const killed = log.killed === true || (log.action === 'KILL' && log.killed !== false);
 
     const row = this.el('div', {
       class: 'timeline-row event-row virtual-item',
@@ -974,6 +1043,7 @@ class SentinelDashboard {
 
   showLineageContextMenu(evt, lineageId) {
     this.removeContextMenu();
+    const tree = this.findLineage(lineageId);
     const menu = this.el('div', {
       id: 'ctx-menu',
       class: 'ctx-menu',
@@ -993,10 +1063,15 @@ class SentinelDashboard {
       mkItem('Focus in graph', () => this.focusLineage(lineageId)),
       mkItem('Open inspector', () => this.openLineageDetail(lineageId)),
       mkItem('Copy lineage ID', () => { navigator.clipboard?.writeText(this.fmt.lineage(lineageId)); this.showToast('Lineage ID copied', 'success'); }),
-      mkItem('Block lineage', () => this.blockLineage(lineageId), true),
-      mkItem('Trust lineage', () => this.trustLineage(lineageId))
+      ...(tree?.blocked
+        ? [mkItem('Unblock lineage', () => this.unblockLineage(lineageId))]
+        : [mkItem('Block lineage', () => this.blockLineage(lineageId), true)]),
+      ...(tree?.trusted
+        ? [mkItem('Untrust lineage', () => this.untrustLineage(lineageId))]
+        : [mkItem('Trust lineage', () => this.trustLineage(lineageId))])
     );
     document.body.appendChild(menu);
+    menu.querySelector('button')?.focus();
     setTimeout(() => document.addEventListener('click', this.removeContextMenu.bind(this), { once: true }), 0);
   }
 
@@ -1026,25 +1101,92 @@ class SentinelDashboard {
     }
   }
 
+  updateHostSelect() {
+    const sel = this.els.hostSelect;
+    if (!sel) return;
+    const hosts = new Set(['all']);
+    for (const t of Object.values(this.state.lineageData || {})) if (t.host) hosts.add(t.host);
+    for (const h of this.state.hosts.keys()) hosts.add(h);
+    for (const l of this.state.rawLogs.slice(0, 1000)) if (l.host) hosts.add(l.host);
+    if (this.state.selectedHost && this.state.selectedHost !== 'all') hosts.add(this.state.selectedHost);
+    const list = [...hosts].sort();
+    const sig = list.join('\u0000');
+    if (sel.dataset.sig !== sig) {
+      sel.replaceChildren(...list.map(h => new Option(h === 'all' ? 'All hosts' : h, h)));
+      sel.dataset.sig = sig;
+    }
+    sel.value = this.state.selectedHost || 'all';
+  }
+
   // ─── Lineage actions ───
+  findLineage(lineageId) {
+    const want = this.fmt.lineage(lineageId).toLowerCase();
+    const byKey = this.state.lineageData?.[want];
+    if (byKey) return byKey;
+    return Object.values(this.state.lineageData || {})
+      .find(t => String(t.lineage_id).toLowerCase() === want) || null;
+  }
+
+  refreshOpenDetail(lineageId) {
+    if (!this.state.detailOpen || this.state.detailLineageId == null) return;
+    if (this.fmt.lineage(this.state.detailLineageId).toLowerCase()
+        !== this.fmt.lineage(lineageId).toLowerCase()) return;
+    this.openLineageDetail(lineageId);
+  }
+
   async blockLineage(lineageId) {
+    const tree = this.findLineage(lineageId);
+    const count = tree ? Object.keys(tree.nodes || {}).length : null;
+    const enforcing = this.state.mode === 'enforce';
+    const impact = count != null ? ` It currently has ${count} known process${count === 1 ? '' : 'es'}.` : '';
+    const detail = enforcing
+      ? `This will SIGKILL every known process in the lineage subtree.${impact}`
+      : `Learn mode is active: the block is recorded, but no process is killed until you switch to enforce.${impact}`;
+    if (!confirm(`Block lineage ${this.fmt.shortLineage(lineageId)}?\n\n${detail}`)) return;
     try {
-      await this.api(`/lineage/${lineageId}/block`, { method: 'POST' });
-      this.showToast(`Lineage ${this.fmt.shortLineage(lineageId)} blocked — SIGKILL sent to tree`, 'success');
+      await this.api(`/lineage/${encodeURIComponent(lineageId)}/block`, { method: 'POST' });
+      this.showToast(enforcing
+        ? `Lineage ${this.fmt.shortLineage(lineageId)} blocked — SIGKILL sent to tree`
+        : `Lineage ${this.fmt.shortLineage(lineageId)} block recorded (learn mode)`, enforcing ? 'success' : 'warning');
       this.fetchLineages();
       this.fetchStats();
+      this.refreshOpenDetail(lineageId);
     } catch (e) {
       this.showToast(`Block failed: ${e.message}`, 'error');
     }
   }
 
+  async unblockLineage(lineageId) {
+    try {
+      await this.api(`/lineage/${encodeURIComponent(lineageId)}/unblock`, { method: 'POST' });
+      this.showToast(`Lineage ${this.fmt.shortLineage(lineageId)} unblocked`, 'success');
+      this.fetchLineages();
+      this.fetchStats();
+      this.refreshOpenDetail(lineageId);
+    } catch (e) {
+      this.showToast(`Unblock failed: ${e.message}`, 'error');
+    }
+  }
+
   async trustLineage(lineageId) {
     try {
-      await this.api(`/lineage/${lineageId}/trust`, { method: 'POST' });
-      this.showToast(`Lineage ${this.fmt.shortLineage(lineageId)} trust toggled`, 'success');
+      await this.api(`/lineage/${encodeURIComponent(lineageId)}/trust`, { method: 'POST' });
+      this.showToast(`Lineage ${this.fmt.shortLineage(lineageId)} trusted — alerts suppressed`, 'success');
       this.fetchLineages();
+      this.refreshOpenDetail(lineageId);
     } catch (e) {
-      this.showToast(`Trust toggle failed: ${e.message}`, 'error');
+      this.showToast(`Trust failed: ${e.message}`, 'error');
+    }
+  }
+
+  async untrustLineage(lineageId) {
+    try {
+      await this.api(`/lineage/${encodeURIComponent(lineageId)}/untrust`, { method: 'POST' });
+      this.showToast(`Lineage ${this.fmt.shortLineage(lineageId)} trust removed`, 'success');
+      this.fetchLineages();
+      this.refreshOpenDetail(lineageId);
+    } catch (e) {
+      this.showToast(`Untrust failed: ${e.message}`, 'error');
     }
   }
 
@@ -1057,10 +1199,14 @@ class SentinelDashboard {
       if ((t.threat_count || 0) > 0 && t.lineage_id != null) threatIds.add(t.lineage_id);
     }
     if (threatIds.size === 0) { this.showToast('No threat lineages to block', 'info'); return; }
-    if (!confirm(`Block ${threatIds.size} lineage(s)? SIGKILL will be sent to every process in each tree.`)) return;
+    const enforcing = this.state.mode === 'enforce';
+    const effect = enforcing
+      ? 'SIGKILL will be sent to every process in each tree.'
+      : 'Learn mode is active: blocks are recorded but nothing is killed until enforce mode.';
+    if (!confirm(`Block ${threatIds.size} lineage(s)? ${effect}`)) return;
     let ok = 0;
     for (const id of threatIds) {
-      try { await this.api(`/lineage/${id}/block`, { method: 'POST' }); ok++; } catch (e) {}
+      try { await this.api(`/lineage/${encodeURIComponent(id)}/block`, { method: 'POST' }); ok++; } catch (e) {}
     }
     this.showToast(`Blocked ${ok}/${threatIds.size} threat lineages`, ok === threatIds.size ? 'success' : 'warning');
     this.fetchLineages();
@@ -1534,9 +1680,9 @@ class SentinelDashboard {
     const content = this.els.detailContent;
     if (content) content.innerHTML = '<div class="mono p-2" style="color:var(--fg-dim)">Loading…</div>';
 
-    let tree = this.state.lineageData[String(lineageId)] || this.state.lineageData[lineageId];
+    let tree = this.findLineage(lineageId);
     try {
-      const fresh = await this.api(`/lineage/${lineageId}`);
+      const fresh = await this.api(`/lineage/${encodeURIComponent(lineageId)}`);
       if (fresh && typeof fresh === 'object' && (fresh.nodes || fresh.root_pid != null)) tree = fresh;
     } catch (e) { /* fall back to cached */ }
 
@@ -1624,11 +1770,16 @@ class SentinelDashboard {
       ])
     ));
 
-    const actions = this.el('div', { class: 'inspector-actions' }, [
-      this.el('button', { class: 'btn-primary', text: 'Block lineage', onclick: () => this.blockLineage(tree.lineage_id) }),
-      this.el('button', { class: 'btn-secondary', text: 'Trust', onclick: () => this.trustLineage(tree.lineage_id) }),
+    const actionButtons = [
+      tree.blocked
+        ? this.el('button', { class: 'btn-secondary', text: 'Unblock lineage', onclick: () => this.unblockLineage(tree.lineage_id) })
+        : this.el('button', { class: 'btn-primary', text: 'Block lineage', onclick: () => this.blockLineage(tree.lineage_id) }),
+      tree.trusted
+        ? this.el('button', { class: 'btn-secondary', text: 'Untrust', onclick: () => this.untrustLineage(tree.lineage_id) })
+        : this.el('button', { class: 'btn-secondary', text: 'Trust', onclick: () => this.trustLineage(tree.lineage_id) }),
       this.el('button', { class: 'btn-secondary', text: 'Copy ID', onclick: () => { navigator.clipboard?.writeText(this.fmt.lineage(tree.lineage_id)); this.showToast('Lineage ID copied', 'success'); } })
-    ]);
+    ];
+    const actions = this.el('div', { class: 'inspector-actions' }, actionButtons);
 
     content.append(
       section('Overview', facts),
@@ -1637,7 +1788,7 @@ class SentinelDashboard {
     );
     if (Object.keys(mitreCounts).length) content.appendChild(section('MITRE ATT&CK', mitreChips));
     content.appendChild(section('Operations', this.el('div', {}, [actions,
-      this.el('p', { class: 'inspector-hint', text: 'Block stops this tree everywhere it runs and is remembered. Trust only suppresses alerts for this lineage and binary.' })
+      this.el('p', { class: 'inspector-hint', text: 'Block stops this lineage subtree everywhere it runs and is remembered; it can be lifted with Unblock. Trust suppresses alerts for this lineage (and is reversible with Untrust).' })
     ])));
   }
 
@@ -1645,6 +1796,7 @@ class SentinelDashboard {
   // ─── Actions ───
   exportJSON() {
     const logs = this.filteredLogs();
+    if (!logs.length) { this.showToast('Nothing to export in the current view', 'info'); return; }
     const payload = { exported_at: new Date().toISOString(), filter: this.state.currentFilter, host: this.state.selectedHost, count: logs.length, events: logs };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1658,10 +1810,11 @@ class SentinelDashboard {
   }
 
   clearFeed() {
+    if (!confirm('Clear the event view in this browser only?\n\nNo data is deleted from the hub or its database.')) return;
     this.state.rawLogs = [];
     this.state.selectedIndex = -1;
     this.renderTimeline();
-    this.showToast('Feed cleared', 'info');
+    this.showToast('Local view cleared (hub data kept)', 'info');
   }
 
   refreshAll() {
@@ -1674,7 +1827,7 @@ class SentinelDashboard {
   // ─── Keyboard ───
   handleKeydown(e) {
     const tag = (e.target?.tagName || '').toUpperCase();
-    const inInput = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+    const inInput = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || !!e.target?.isContentEditable;
 
     if (this.state.paletteOpen) {
       if (e.key === 'Escape') { e.preventDefault(); this.closeCommandPalette(); return; }
@@ -1688,6 +1841,16 @@ class SentinelDashboard {
     if (this.state.detailOpen) {
       if (e.key === 'Escape') { e.preventDefault(); this.closeLineageDetail(); return; }
       if (e.key === 'Tab') { this.trapTab(e, this.els.detail); return; }
+    }
+
+    if (e.key === 'Escape' && !inInput) {
+      this.removeContextMenu();
+      const sb = this.els.sidebar;
+      if (sb?.classList.contains('open')) {
+        sb.classList.remove('open');
+        this.state.sidebarCollapsed = true;
+        this.$('#sidebar-toggle')?.setAttribute('aria-expanded', 'false');
+      }
     }
 
     if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); this.openCommandPalette(); return; }
@@ -1796,7 +1959,7 @@ class SentinelDashboard {
     this.els.timeRange?.addEventListener('change', (e) => {
       this.state.timeRange = e.target.value;
       this.showToast(`Time range: ${e.target.selectedOptions[0]?.text || e.target.value}`, 'info');
-      if (e.target.value !== 'live') this.fetchInitialLogs();
+      this.fetchInitialLogs();
     });
 
     this.els.paletteInput?.addEventListener('input', (e) => this.renderPaletteResults(e.target.value));
@@ -1816,10 +1979,13 @@ class SentinelDashboard {
           tip.classList.remove('hidden');
           tip.style.left = (e.clientX - rect.left + 12) + 'px';
           tip.style.top = (e.clientY - rect.top + 12) + 'px';
-          tip.innerHTML = `<div style="color:var(--accent)">${this.esc(hit.comm)}</div>` +
-            `<div>pid ${hit.pid} · ${hit.isRoot ? 'root' : 'child'}</div>` +
-            `<div>${this.esc(hit.host || '')}</div>` +
-            (hit.threats ? `<div style="color:var(--high)">${hit.threats} threat(s)</div>` : '');
+          const line = (text, color) => this.el('div', { text, style: color ? { color } : {} });
+          tip.replaceChildren(
+            line(hit.comm || '?', 'var(--accent)'),
+            line(`pid ${hit.pid} · ${hit.isRoot ? 'root' : 'child'}`),
+            line(hit.host || ''),
+            ...(hit.threats ? [line(`${hit.threats} threat(s)`, 'var(--high)')] : [])
+          );
           canvas.style.cursor = 'pointer';
         } else {
           tip?.classList.add('hidden');
@@ -1864,7 +2030,13 @@ class SentinelDashboard {
     this.layoutTimeline();
     this.startPolling();
     this.connectEventStream();
-    if (this.state.sidebarCollapsed) this.toggleSidebar(), (this.state.sidebarCollapsed = true);
+    if (this.state.sidebarCollapsed && !window.matchMedia('(max-width: 760px)').matches && this.els.sidebar) {
+      this.els.sidebar.style.width = '0';
+      this.els.sidebar.style.overflow = 'hidden';
+      this.els.sidebar.style.borderRightWidth = '0';
+    }
+    this.$('#sidebar-toggle')?.setAttribute('aria-expanded',
+      this.els.sidebar?.classList.contains('open') || !this.state.sidebarCollapsed ? 'true' : 'false');
     console.log('[Sentinel] dashboard mounted');
   }
 }
