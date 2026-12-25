@@ -40,6 +40,7 @@ class SentinelDashboard {
       adminOpen: false,
       adminTab: 'account',
       reportsOpen: false,
+      auditOpen: false,
       openIncidents: 0
     };
 
@@ -1713,7 +1714,8 @@ class SentinelDashboard {
       { group: 'Admin', label: 'Manage users & roles', keywords: 'admin users roles access control accounts', action: () => this.openAdminPanel('users') },
       { group: 'Admin', label: 'Active sessions (admin)', keywords: 'sessions devices login active admin', action: () => this.openAdminPanel('sessions') },
       { group: 'Incidents', label: 'Incident reports', keywords: 'incident reports ir report download', action: () => this.openReportsPanel() },
-      { group: 'Incidents', label: 'Generate incident report for selected lineage', keywords: 'incident report generate snapshot lineage', action: () => this.generateReportForSelection() }
+      { group: 'Incidents', label: 'Generate incident report for selected lineage', keywords: 'incident report generate snapshot lineage', action: () => this.generateReportForSelection() },
+      { group: 'Incidents', label: 'Audit log', keywords: 'audit log who did what security', action: () => this.openAuditPanel() }
     );
     return items;
   }
@@ -2345,6 +2347,45 @@ class SentinelDashboard {
     await this.generateReport(String(this.fmt.lineage(lineageId)));
   }
 
+  // ─── Audit log panel ───
+  openAuditPanel() {
+    this.state.auditOpen = true;
+    this.closeReportsPanel();
+    this.els.auditPanel?.classList.remove('hidden');
+    this.$('#audit-close')?.focus();
+    this.loadAuditLog();
+  }
+
+  closeAuditPanel() {
+    this.state.auditOpen = false;
+    this.els.auditPanel?.classList.add('hidden');
+    this.$('#act-audit')?.focus();
+  }
+
+  async loadAuditLog() {
+    const body = this.els.auditBody;
+    if (!body) return;
+    body.replaceChildren(this.el('div', { class: 'panel-empty', text: 'Loading…' }));
+    try {
+      const data = await this.api('/api/v1/audit?limit=100');
+      const entries = data.audit || [];
+      const rows = entries.map(e => [
+        this.fmt.date(e.ts),
+        e.actor || '—',
+        e.action || '—',
+        this.el('span', { class: 'mono truncate', title: e.detail || '', text: (e.detail || '').slice(0, 120) })
+      ]);
+      const sec = this._panelSection(`Audit log (${data.total || 0} entries)`, [
+        this.el('p', { class: 'panel-muted', text: 'Who did what, when. Admin-only. Most recent first.' }),
+        rows.length ? this._table(['When', 'Actor', 'Action', 'Detail'], rows)
+          : this.el('div', { class: 'panel-empty', text: 'No audit entries recorded yet.' })
+      ]);
+      body.replaceChildren(sec);
+    } catch (e) {
+      body.replaceChildren(this.el('div', { class: 'panel-empty', text: `Could not load audit log: ${e.message}` }));
+    }
+  }
+
   // ─── Actions ───
   exportJSON() {
     const logs = this.filteredLogs();
@@ -2399,6 +2440,11 @@ class SentinelDashboard {
     if (this.state.reportsOpen) {
       if (e.key === 'Escape') { e.preventDefault(); this.closeReportsPanel(); return; }
       if (e.key === 'Tab') { this.trapTab(e, this.els.reportsPanel); return; }
+    }
+
+    if (this.state.auditOpen) {
+      if (e.key === 'Escape') { e.preventDefault(); this.closeAuditPanel(); return; }
+      if (e.key === 'Tab') { this.trapTab(e, this.els.auditPanel); return; }
     }
 
     if (this.state.detailOpen) {
@@ -2493,6 +2539,7 @@ class SentinelDashboard {
       actClear: this.data('act-clear'),
       actBlockAll: this.data('act-block-all'),
       actReports: this.data('act-reports'),
+      actAudit: this.data('act-audit'),
       actRefresh: this.data('act-refresh'),
       accountBtn: this.data('account-btn'),
       adminPanel: this.data('admin-panel'),
@@ -2501,7 +2548,10 @@ class SentinelDashboard {
       adminClose: this.data('admin-close'),
       reportsPanel: this.data('reports-panel'),
       reportsBody: this.data('reports-body'),
-      reportsClose: this.data('reports-close')
+      reportsClose: this.data('reports-close'),
+      auditPanel: this.data('audit-panel'),
+      auditBody: this.data('audit-body'),
+      auditClose: this.data('audit-close')
     };
   }
 
@@ -2519,12 +2569,15 @@ class SentinelDashboard {
     this.els.actBlockAll?.addEventListener('click', () => this.blockAllThreats());
     this.els.actRefresh?.addEventListener('click', () => this.refreshAll());
     this.els.actReports?.addEventListener('click', () => this.openReportsPanel());
+    this.els.actAudit?.addEventListener('click', () => this.openAuditPanel());
     this.data('metric-reports')?.addEventListener('click', () => this.openReportsPanel());
     this.els.accountBtn?.addEventListener('click', () => this.openAdminPanel('account'));
     this.els.adminClose?.addEventListener('click', () => this.closeAdminPanel());
     this.els.reportsClose?.addEventListener('click', () => this.closeReportsPanel());
+    this.els.auditClose?.addEventListener('click', () => this.closeAuditPanel());
     this.els.adminPanel?.addEventListener('click', (e) => { if (e.target === this.els.adminPanel) this.closeAdminPanel(); });
     this.els.reportsPanel?.addEventListener('click', (e) => { if (e.target === this.els.reportsPanel) this.closeReportsPanel(); });
+    this.els.auditPanel?.addEventListener('click', (e) => { if (e.target === this.els.auditPanel) this.closeAuditPanel(); });
     this.data('graph-center')?.addEventListener('click', () => this.graphCenterRoot());
     this.data('graph-zoom-in')?.addEventListener('click', () => this.graphZoom(1.2));
     this.data('graph-zoom-out')?.addEventListener('click', () => this.graphZoom(1 / 1.2));

@@ -1952,6 +1952,36 @@ def metrics():
     return Response("\n".join(lines), mimetype="text/plain")
 
 
+# ─── Audit Log Endpoint (admin) ───
+@app.route("/api/v1/audit", methods=["GET"])
+def api_audit():
+    """Return recent audit log entries. Admin only."""
+    claims, err = _session_api("admin")
+    if err:
+        return err
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        limit = 100
+    limit = max(1, min(limit, 1000))
+    try:
+        offset = int(request.args.get("offset", "0"))
+    except ValueError:
+        offset = 0
+    offset = max(0, offset)
+    with closing(sa.db()) as c:
+        total = c.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        rows = c.execute(
+            "SELECT id, ts, actor, action, detail FROM audit "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset)).fetchall()
+    entries = [
+        {"id": r["id"], "ts": r["ts"], "actor": r["actor"],
+         "action": r["action"], "detail": r["detail"]} for r in rows
+    ]
+    return jsonify({"audit": entries, "total": total, "limit": limit, "offset": offset})
+
+
 # ─── Production serving ───
 # State lives behind state.StateBackend:
 #   • SENTINEL_REDIS_URL unset → in-memory state. Serve with EXACTLY ONE worker:
