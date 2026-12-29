@@ -1,35 +1,63 @@
-# Python
+# ──────────────────────────────────────────────────────────────────────────────
+# SENTINEL .gitignore — keep secrets, state, build artifacts, and caches out.
+# ──────────────────────────────────────────────────────────────────────────────
+
+# ── Python ──
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
+*.egg-info/
+*.egg
+.tox/
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+
+# ── Virtualenvs ──
 .venv/
 venv/
+env/
 
-# Build
+# ── Build artifacts ──
 build/
 dist/
 *.o
-*.egg-info/
+*.a
+*.so
 
-# Runtime state
+# ── Runtime state (kept off the repo on purpose) ──
 lineage_db.json
 agent_state.json
 cve_definitions.json
 sentinel.db
-*.log
-sentinel_alerts.json
-allowlist.key
-
-# Environment / secrets
-.env
-
-# OS
-.DS_Store
-
-# SQLite runtime files
 *.db
 *.db-shm
 *.db-wal
+sentinel_alerts.json
+allowlist.key
+kills.log
+*.log
 
-# Internal review notes (not for public repo)
+# ── Environment / secrets ──
+.env
+sentinel.env
+
+# ── OS ──
+.DS_Store
+Thumbs.db
+
+# ── Installer artifacts ──
+/etc/sentinel/
+/var/lib/sentinel/
+/opt/sentinel/
+/opt/sentinel.staging/
+
+# ── Internal review notes (not for public repo) ──
 LOGIC_REVIEW.md
+
+# ── IDE / editors ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
