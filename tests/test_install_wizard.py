@@ -11,11 +11,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 INSTALL = str(REPO / "install.sh")
+ETC_DIR = tempfile.mkdtemp(prefix="sentinel-install-etc-")
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 
 
 def plain(args):
+    env = {**os.environ, "SENTINEL_ETC_DIR": ETC_DIR}
     r = subprocess.run(["bash", INSTALL, *args], stdin=subprocess.DEVNULL,
+                       env=env,
                        capture_output=True, text=True, timeout=30)
     return r.returncode, r.stdout + r.stderr
 
@@ -24,6 +27,7 @@ def tty(args, answers, idle=2.0, timeout=20):
     """Run the installer on a pseudo-terminal, typing `answers` at the prompts."""
     pid, fd = pty.fork()
     if pid == 0:
+        os.environ["SENTINEL_ETC_DIR"] = ETC_DIR
         os.execvp("bash", ["bash", INSTALL, *args])
     out, i, last, t0 = b"", 0, time.time(), time.time()
     while time.time() - t0 < timeout:

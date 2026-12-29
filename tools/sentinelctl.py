@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-VERSION = "2.2.0"
+VERSION = "1.0.0-beta"
 DEFAULT_ENV_FILE = "/etc/sentinel/sentinel.env"
 DEFAULT_RULES_FILE = "/etc/sentinel/rules.yaml"
 UPDATE_RUNNING_STATES = {"starting", "fetching", "building", "staging", "verifying", "cutover"}

@@ -1,14 +1,14 @@
 # SENTINEL
 
-**Self-hosted eBPF endpoint detection and response for Linux.**
+**Self-hosted eBPF endpoint detection and response for Linux. Open source, MIT licensed.**
 
-SENTINEL watches kernel exec, connect, and open events through eBPF CO-RE, follows every process back through its ancestry (lineage), and can kill an entire process tree when a rule fires. One install, one host, one console. No cloud account, no managed control plane, no telemetry leaving your network.
+SENTINEL attaches to the kernel with eBPF CO-RE and ties every process exec, outbound connection, and sensitive file open to its full process ancestry. When a detection rule fires, it can kill the offending **lineage** — the process and every child it spawned — not just one spoofable pid. One install, one host, one console: no cloud account, no managed control plane, no telemetry leaving your network.
 
 [![Release](https://img.shields.io/github/v/release/SWITCHER-X/sentinel?include_prereleases&style=flat-square&label=release&color=2ea043)](https://github.com/SWITCHER-X/sentinel/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/SWITCHER-X/sentinel/kernel-test.yml?branch=master&style=flat-square&label=CI)](https://github.com/SWITCHER-X/sentinel/actions/workflows/kernel-test.yml?query=branch%3Amaster)
 [![Platform](https://img.shields.io/badge/platform-linux%20x86_64-1f6feb?style=flat-square)](#requirements)
-[![Status](https://img.shields.io/badge/status-alpha-d29922?style=flat-square)](#status)
-[![License](https://img.shields.io/badge/license-source--available-6e7781?style=flat-square)](LICENSE)
+[![Status](https://img.shields.io/badge/status-stable%20beta-2ea043?style=flat-square)](#status)
+[![License](https://img.shields.io/badge/license-MIT-2ea043?style=flat-square)](LICENSE)
 
 **Quick start** · **[60-second tour](#a-60-second-tour)** · **[Key concepts](#key-concepts)** · **[Installation](#installation)** · **[Configuration](#configuration)** · **[Troubleshooting](#troubleshooting)** · **[Security](docs/SECURITY.md)** · **[Operations](docs/OPERATIONS.md)
 
@@ -174,6 +174,7 @@ SENTINEL is built for servers running websites. It does not kill PID 1, the agen
 ```bash
 git clone https://github.com/SWITCHER-X/sentinel.git
 cd sentinel
+git checkout v1.0.0-beta    # pin the signed release tag (recommended)
 sudo ./install.sh           # interactive: ~7 questions, each with a default
 ```
 
@@ -207,7 +208,7 @@ xdg-open http://127.0.0.1:5000   # log in as admin
 | x86_64 host (**arm64: planned**) | shipped `ebpf/vmlinux.h` is an x86_64 BTF dump |
 | Linux 5.4+ with BTF (`/sys/kernel/btf/vmlinux`) | CO-RE object loading |
 | tracefs (`/sys/kernel/tracing` or debugfs fallback) | tracepoint attachment |
-| BPF LSM in the active LSM list | enforcement hooks (`task_kill`, `file_open`) |
+| BPF LSM in the active LSM list | enforcement hooks (`task_kill`, `bprm_check_security`) |
 | Python 3.10+ and systemd | hub and services |
 | root for the agent | eBPF needs `CAP_BPF`/`CAP_SYS_ADMIN` |
 
@@ -335,19 +336,20 @@ Updates verify tag/commit signatures by default (see [Verified releases](#verifi
 
 ## Verified releases
 
-`v1.0.0-alpha` is signed with SSH. The public key ships in [docs/signing-key.pub](docs/signing-key.pub):
+`v1.0.0-beta` is signed with SSH. The public key ships in [docs/signing-key.pub](docs/signing-key.pub):
 
 ```
-SHA256:5wCBDa/K3kXd1qsYl6CT/YXcmw6jorMjwOgOOZUO5YU
+SHA256:wbe0D2t/fjGFydjrGHpVACuuGIhKFRCz0trTjrXihVA
 ```
 
 - `install.sh` writes `/etc/sentinel/allowed_signers` and points git at it.
 - With `SENTINEL_UPDATE_VERIFY=1` (default) the updater runs `git verify-tag` / `git verify-commit` and **aborts before building** an unsigned ref.
 - Branch installs print an explicit warning and run unverified — install from the tag for production.
 - Compare the fingerprint out of band before trusting a download.
+- The beta release rotates the alpha signing key. Existing installs should re-run `sudo ./install.sh` (or update `/etc/sentinel/allowed_signers`) before updating to a beta tag.
 
 > [!WARNING]
-> The alpha signing key was generated on the maintainer's build host. Rotate it to an offline key before a GA release.
+> The beta signing key was generated on the maintainer's build host. Rotate it to an offline key before a 1.0 GA release.
 
 ## Security model
 
@@ -370,7 +372,7 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the full security model.
 | Ubuntu 24.04.5 (QEMU, TCG) | 6.8.0-147, BTF | verifier loads all programs | not exercised there |
 | Arch Linux x86_64 | rolling, BTF, BPF LSM | attaches once tracefs is mounted | run `tools/verify_enforcement.py` |
 
-Enforcement is verified per kernel with `tools/verify_enforcement.py`. A failure on one distro is expected alpha behavior — better listed than discovered.
+Enforcement is verified per kernel with `tools/verify_enforcement.py`. A failure on one distro is expected beta behavior — better listed than discovered.
 
 ## Development
 
@@ -385,10 +387,10 @@ Design decisions: [DESIGN.md](DESIGN.md) · product context: [PRODUCT.md](PRODUC
 
 ## Status
 
-> [!CAUTION]
-> **Alpha.** Enforcement depends on your kernel's BTF/LSM/tracefs, rules need tuning per host, and the update trust chain assumes you install from a signed tag. The pieces that make it usable — learn mode, trust lists, diagnostics, staged updates, a calm console — exist so alpha is not another word for sharp edges everywhere.
+> [!NOTE]
+> **Stable beta.** The sensor, lineage tracking, enforcement, authentication, and staged updates are exercised on real kernels and covered by the test suite. Expect to tune rules for your host, and verify enforcement on your kernel after upgrades using learn mode and `tools/verify_enforcement.py`.
 
-Want to pilot SENTINEL in a company? Pilot and commercial terms are available on request — see [LICENSE](LICENSE) for the contact line.
+SENTINEL is open source under the MIT license. Issues and pull requests are welcome.
 
 ## Getting help
 
@@ -399,4 +401,4 @@ Want to pilot SENTINEL in a company? Pilot and commercial terms are available on
 
 ## License
 
-See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

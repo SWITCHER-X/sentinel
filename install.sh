@@ -116,7 +116,7 @@ if [[ -n "$W_PORT" ]] && (( W_PORT < 1 || W_PORT > 65535 )); then die "--port mu
 
 OPT=/opt/sentinel
 VARLIB=/var/lib/sentinel
-ETC=/etc/sentinel
+ETC="${SENTINEL_ETC_DIR:-/etc/sentinel}"
 PORT="${SENTINEL_PORT:-5000}"
 
 # ─── Interactive setup ───
@@ -212,7 +212,7 @@ if [[ $INTERACTIVE -eq 1 ]]; then
   fi
   if [[ -z "$W_PORT" ]]; then ask_number W_PORT "Dashboard port" "$PORT" 1 65535; fi
   if [[ -z "$W_RETENTION" ]]; then ask_number W_RETENTION "Days to keep events (0 = forever)" "${_old_ret:-30}" 0 3650; fi
-  if [[ $RESET_CREDS -eq 1 || ! -f /etc/sentinel/sentinel.env ]]; then
+  if [[ $RESET_CREDS -eq 1 || ! -f "$ETC/sentinel.env" ]]; then
     ask_choice _c "Dashboard admin password?" 1 \
       "Generate a strong one for me (shown once at the end)" \
       "I will type my own"
@@ -724,11 +724,11 @@ fi
 # Release-signing trust anchor: verify-tag/verify-commit needs the public key.
 SIGNING_PUB="$SRC_DIR/docs/signing-key.pub"
 if [[ -f "$SIGNING_PUB" ]] && command -v ssh-keygen >/dev/null 2>&1; then
-  install -d -m 755 /etc/sentinel
-  { printf '* '; tr -d '\n' < "$SIGNING_PUB"; printf '\n'; } > /etc/sentinel/allowed_signers
-  chmod 644 /etc/sentinel/allowed_signers
+  install -d -m 755 "$ETC"
+  { printf '* '; tr -d '\n' < "$SIGNING_PUB"; printf '\n'; } > "$ETC/allowed_signers"
+  chmod 644 "$ETC/allowed_signers"
   if command -v git >/dev/null 2>&1; then
-    git config --system gpg.ssh.allowedSignersFile /etc/sentinel/allowed_signers 2>/dev/null || true
+    git config --system gpg.ssh.allowedSignersFile "$ETC/allowed_signers" 2>/dev/null || true
     git config --system gpg.format ssh 2>/dev/null || true
   fi
   note "release signing key installed (allowed_signers)"

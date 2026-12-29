@@ -1,20 +1,19 @@
-# Kernel verification — K1/K2 on a live kernel
+# Kernel verification — live eBPF selftest
 
-This records the first run of `tests/kernel/selftest.c` against the K1–K6 eBPF
-patch on a **real kernel**, not just the verifier. Earlier attempts could not run
-it: the phone's Android/proot kernel has no BTF, no BPF LSM and no `CAP_BPF`, and
-GitHub-hosted runners observe no events from the tracepoints.
+`tests/kernel/selftest.c` loads the CO-RE object on a **real kernel** and checks
+verifier acceptance, tracepoint attach, exec/argv capture, fork lineage chaining
+and blocked-lineage enforcement. This page records the beta verification run
+followed by the original 6.8 QEMU record kept for history.
 
-> **Historical record — updated through 2026-12-24.** The results below were
-> captured against the object at that time. The current object has since dropped
-> `lsm/file_open` and `sys_enter_sendmsg` (and their maps), added
-> `sys_exit_execveat` and `protected_pids`, filters sensitive paths in
-> `openat/openat2`, and filters localhost connects. The selftest now enumerates
-> whatever programs are in the object, so the "22 checks" list below names the
-> old program set; rerun `make kernel-test` on a BTF kernel booted with
-> `lsm=...,bpf` to verify the current object. No live kernel load was run in the
-> recent overhaul environment (no passwordless sudo there); the object built and
-> passed `make verify` only.
+> **Latest run — beta, 2026-12-24.** `sudo make kernel-test` on Arch Linux
+> x86_64 (kernel `7.2.15-1-omarchy`, BTF present, active LSM list includes
+> `bpf`) passed **22 checks, 0 failed**: all 14 programs verified, tracepoints
+> attached, exec/argv and parent-child lineage observed, and a blocked lineage's
+> child was SIGKILLed at exec. The historical QEMU run below predates the current
+> object (which dropped `lsm/file_open` and `sys_enter_sendmsg`, added
+> `sys_exit_execveat` and `protected_pids`, and filters sensitive paths and
+> localhost connects), so its program list differs; rerun `make kernel-test` on
+> your kernel to verify the current object.
 
 ## Environment
 

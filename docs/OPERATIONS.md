@@ -132,7 +132,7 @@ sudo python3 tools/verify_enforcement.py
 
 > [!IMPORTANT]
 > Do this after kernel upgrades, rule-pack changes and updates. Expect
-> `4 passed, 0 failed` with the SIGKILL check returning `rc=-9`.
+> `5 passed, 0 failed` with the SIGKILL check returning `rc=-9`.
 
 ### Updating and rollback
 

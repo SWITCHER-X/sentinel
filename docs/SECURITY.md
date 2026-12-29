@@ -111,7 +111,7 @@ The updater fetches `SENTINEL_UPDATE_REF`. `SENTINEL_UPDATE_VERIFY` defaults to
 
 | Setting | Effect |
 | :--- | :--- |
-| `SENTINEL_UPDATE_REF=v1.0.0-alpha` | pinned release tag |
+| `SENTINEL_UPDATE_REF=v1.0.0-beta` | pinned release tag |
 | `SENTINEL_UPDATE_VERIFY=1` | signature required (default in fresh installs) |
 | branch install | verification off + explicit warning |
 | remove `/etc/sudoers.d/sentinel-update` | disable dashboard-triggered updates entirely |
@@ -120,14 +120,18 @@ The installer writes `/etc/sentinel/allowed_signers` from
 `docs/signing-key.pub` and points git at it:
 
 ```
-SHA256:5wCBDa/K3kXd1qsYl6CT/YXcmw6jorMjwOgOOZUO5YU
+SHA256:wbe0D2t/fjGFydjrGHpVACuuGIhKFRCz0trTjrXihVA
 ```
 
 > [!WARNING]
-> Compare that fingerprint out of band before trusting a release. The alpha key
+> Compare that fingerprint out of band before trusting a release. The beta key
 > was generated on the maintainer's build host — rotate to an offline key before
-> GA. A key shipped by the same repo it protects only proves integrity against
+> 1.0 GA. A key shipped by the same repo it protects only proves integrity against
 > channel compromise, not against a compromised repository.
+>
+> The beta release rotates the alpha signing key. Re-run `sudo ./install.sh`
+> (or refresh `/etc/sentinel/allowed_signers`) before updating an alpha install
+> to a beta tag.
 
 ## Login hardening
 
@@ -177,13 +181,13 @@ in telemetry and reports pass through `redact_cmdline` (passwords, tokens, keys,
 
 ## Known limits
 
-Alpha trade-offs, accepted on purpose and scheduled to change:
+Beta trade-offs, accepted on purpose and scheduled to change:
 
 | Limit | What it means | Mitigation / status |
 | :--- | :--- | :--- |
 | One shared `X-Sentinel-Key` for all agents | any holder can inject events and spoof `node_id` | rotate the key; per-agent keys are planned |
 | Plain HTTP between agent and hub | the key and command lines are readable on the wire unless you add TLS | terminate TLS in front of the hub (see above) or keep it on localhost |
-| Release signing key is an alpha key from the maintainer's build host | a compromised build host can sign a release the updater trusts | verify the fingerprint out of band; rotate to an offline key before GA |
+| Release signing key is generated on the maintainer's build host | a compromised build host can sign a release the updater trusts | verify the fingerprint out of band; rotate to an offline key before 1.0 GA |
 | Single-node design | no cross-host correlation | multi-host needs per-agent keys; planned |
 
 > [!NOTE]
@@ -195,4 +199,4 @@ Alpha trade-offs, accepted on purpose and scheduled to change:
 > [!IMPORTANT]
 > Open a **private security advisory** on the GitHub repository — not a public
 > issue. Include the commit, kernel version and a reproduction. There is no bug
-> bounty; this is an alpha project.
+> bounty; this is a beta project.

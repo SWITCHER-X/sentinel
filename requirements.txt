@@ -2,10 +2,6 @@
 # Install: pip install -r requirements.txt
 
 # Core
-# NOTE: bcc (BPF Compiler Collection python bindings) is a DISTRO package,
-# NOT available on PyPI — installed by install.sh via pacman/apt/dnf:
-#   Arch: python-bcc · Debian/Ubuntu: python3-bcc · Fedora: python3-bcc
-psutil>=5.9.0
 pyyaml>=6.0
 requests>=2.31.0
 
@@ -21,7 +17,3 @@ gunicorn>=21.2.0
 # Multi-worker hub state (optional — only needed when SENTINEL_REDIS_URL is set;
 # without it the hub uses in-memory state and must run with a single worker)
 # redis>=5.0.0
-
-# Optional: for development
-# pytest>=7.4.0
-# black>=23.0.0

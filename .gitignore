@@ -37,6 +37,7 @@ sentinel_alerts.json
 allowlist.key
 kills.log
 *.log
+collector/reports/
 
 # ── Environment / secrets ──
 .env
@@ -52,7 +53,7 @@ Thumbs.db
 /opt/sentinel/
 /opt/sentinel.staging/
 
-# ── Internal review notes (not for public repo) ──
+# ── Local review notes ──
 LOGIC_REVIEW.md
 
 # ── IDE / editors ──
