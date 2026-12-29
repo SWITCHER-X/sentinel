@@ -1,4 +1,4 @@
-# SENTINEL — Lineage EDR
+# SENTINEL — Product
 
 Self-hosted, single-node Linux endpoint detection and response built on eBPF process lineage. Ships two processes: a **hub** (collector + web console) and an **agent** that reports executions, connections, file access, and blocked lineages.
 
@@ -22,7 +22,7 @@ The console's primary surface is the event feed — not a cockpit of gauges. Eve
 ### 2. Investigate
 Open one event and understand the chain: rule, lineage, parent, pid, host, argv, MITRE technique.
 
-Press `I` to enter investigation mode: rule/pid/lineage columns appear, a lineage graph pane opens, and an inspector shows the process tree, event history, MITRE chips, and block/trust/trust actions.
+Press `I` to enter investigation mode: rule/pid/lineage columns appear, a lineage graph pane opens, and an inspector shows the process tree, event history, MITRE chips, and block/trust actions.
 
 ### 3. Respond
 Switch learn/enforce, block a lineage, export evidence, audit.
