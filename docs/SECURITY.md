@@ -15,6 +15,14 @@
 > your kernel, and kills processes by design. Run it on hosts you own, with the
 > same care you'd give any root daemon.
 
+## Quick secure start
+
+1. **Install with defaults** — `sudo ./install.sh` binds the hub to `127.0.0.1` only, starts in **learn** mode (logs, never kills), and prints the admin password once.
+2. **Log in**, then immediately **change the generated password** from the Account panel. The password lives in `/etc/sentinel/sentinel.env` (mode `600`) only until you change it.
+3. **Terminate TLS** in front of the hub — see [TLS in front of the hub](#tls-in-front-of-the-hub) — and set `SENTINEL_TRUST_PROXY=1`.
+4. **Pin updates to a signed tag** — `SENTINEL_UPDATE_REF` and `SENTINEL_UPDATE_VERIFY=1` (default). Never run unverified branch installs in production.
+5. **Prove enforcement** — `sudo python3 tools/verify_enforcement.py` confirms the sensor kills in enforce mode and survives in learn mode before you trust it on a live host.
+
 ## Trust boundaries
 
 ```mermaid

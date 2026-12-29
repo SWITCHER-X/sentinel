@@ -6,6 +6,24 @@
 
 [README](../README.md) · [Security](SECURITY.md) · [Console design](../DESIGN.md)
 
+## First 10 minutes
+
+1. **Open the console** at `http://127.0.0.1:5000` and log in as admin. The password was printed once by `install.sh` and saved to `/etc/sentinel/sentinel.env`.
+2. **Scan the feed.** Rows are one event each — time, severity, process, context. Filter by severity or host if it's busy.
+3. **Click a suspicious row, press `I`.** You get the forensic view: rule, pid, lineage, graph, argv, MITRE technique.
+4. **Decide.** Block the lineage (kills the tree, remembered across restarts), trust it (silences alerts), or ignore it.
+5. **Verify.** `sudo python3 tools/verify_enforcement.py` proves enforcement actually kills in enforce mode and survives in learn mode.
+
+<figure>
+  <img src="../sentinel-redesign-dark.png" width="700" alt="SENTINEL console in dark mode" />
+  <figcaption>Dark mode (default): event feed, lineage rail, inspector closed.</figcaption>
+</figure>
+
+<figure>
+  <img src="../sentinel-redesign-investigation.png" width="700" alt="SENTINEL investigation mode" />
+  <figcaption>Investigation mode (`I`): rule/pid/lineage columns, lineage graph, inspector actions.</figcaption>
+</figure>
+
 </div>
 
 ---
