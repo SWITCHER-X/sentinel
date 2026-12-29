@@ -1,6 +1,7 @@
 # SENTINEL
 
-**Self-hosted eBPF endpoint detection and response for Linux.**  
+**Self-hosted eBPF endpoint detection and response for Linux.**
+
 Every process, connection, and sensitive file access — traced back through its process **lineage**, and killable as a tree. One install, one host, one console. No cloud account, no managed control plane.
 
 [![Release](https://img.shields.io/github/v/release/SWITCHER-X/sentinel?include_prereleases&style=flat-square&label=release&color=2ea043)](https://github.com/SWITCHER-X/sentinel/releases)
@@ -10,6 +11,36 @@ Every process, connection, and sensitive file access — traced back through its
 [![License](https://img.shields.io/badge/license-source--available-6e7781?style=flat-square)](LICENSE)
 
 **Quick start** · **[60-second tour](#a-60-second-tour)** · **[Key concepts](#key-concepts)** · **[Installation](#installation)** · **[Configuration](#configuration)** · **[Troubleshooting](#troubleshooting)** · **[Security](docs/SECURITY.md)** · **[Operations](docs/OPERATIONS.md)
+
+---
+
+## Why SENTINEL
+
+Most EDR tools are cloud-managed, agent-heavy, and opaque. SENTINEL is the opposite:
+
+- **Self-hosted by design.** Everything runs on your host. No SaaS, no external telemetry, no phone-home.
+- **Lineage-first, not pid-first.** Detections follow the full process tree. Blocking kills the root and every child it spawned — not just a single, spoofable pid.
+- **Learn before you kill.** Default learn mode logs everything without touching a process. Tune rules safely, then flip to enforce.
+- **Calm by design.** No neon dashboards, no gauge grids, no hero metrics. The event feed is the page. Everything else is progressive disclosure.
+- **Audited everywhere.** Every admin action — block, trust, mode switch, user change — is recorded with operator and time.
+
+<details>
+<summary><b>SENTINEL vs typical cloud EDR</b></summary>
+
+| | Typical cloud EDR | SENTINEL |
+| :--- | :--- | :--- |
+| Telemetry | shipped off-host | stays on your host |
+| Control plane | managed SaaS | you own it |
+| Detection unit | process / pid | process lineage tree |
+| Default posture | enforce | learn (safe to tune) |
+| UI | cockpit of gauges | event feed, progressive disclosure |
+| Install | MSI / agent fleet | one shell script, one host |
+
+</details>
+
+---
+
+## What it does, in one screen
 
 ---
 
@@ -375,6 +406,13 @@ Design decisions: [DESIGN.md](DESIGN.md) · product context: [PRODUCT.md](PRODUC
 > **Alpha.** Enforcement depends on your kernel's BTF/LSM/tracefs, rules need tuning per host, and the update trust chain assumes you install from a signed tag. The pieces that make it usable — learn mode, trust lists, diagnostics, staged updates, a calm console — exist so alpha is not another word for sharp edges everywhere.
 
 Want to pilot SENTINEL in a company? Pilot and commercial terms are available on request — see [LICENSE](LICENSE) for the contact line.
+
+## Getting help
+
+- **Bugs or feature requests:** open an issue on GitHub
+- **Security reports:** see [docs/SECURITY.md](docs/SECURITY.md) — please do not disclose vulnerabilities in public issues
+- **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md) for the commit convention, PR checklist, and review expectations
+- **Design and product context:** [DESIGN.md](DESIGN.md), [PRODUCT.md](PRODUCT.md)
 
 ## License
 
